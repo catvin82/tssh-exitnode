@@ -1,0 +1,250 @@
+# tssh-exitnode
+
+A Rust control daemon (`tsshd`) and setup tooling for a **Tailscale exit node whose
+internet egress is routed through Surfshark WireGuard**. The host joins your
+tailnet with `tailscaled`, advertises itself as an exit node, and bridges
+client traffic into a WireGuard tunnel (`wg-quick`). The daemon also offers a
+small JSON status API bound **only to the tailnet IP**.
+
+Architecture is inspired by [tailscale-surfshark](https://github.com/ben4523/tailscale-surfshark),
+but written from scratch in Rust with a pure-logic core crate and a thin daemon.
+
+## Architecture
+
+```
+                    tailnet
+   ┌─────────────┐   client    ┌──────────────────── Orange Pi 5 / Linux ────────────────────┐
+   │  laptop /   │────────────▶│ tailscaled  ──▶  tailscale0 (100.64.0.0/10)                  │
+   │  phone ...  │  exit node  │       │                                                      │
+   └─────────────┘             │       ▼                                                      │
+                               │   iptables NAT + FORWARD  (chains TSSHD-FWD / TSSHD-NAT)     │
+                               │       │                                                      │
+                               │       ▼                                                      │
+                               │   wg0 / dausos (Surfshark WireGuard) ──▶ eth0 ──▶ ISP ──▶ 🌍 │
+                               │                                                              │
+                               │   tsshd (supervisor + watchdog + JSON API on tailnet IP)     │
+                               └──────────────────────────────────────────────────────────────┘
+```
+
+Traffic flow: `client → tailscale0 → iptables FORWARD/NAT → wg0 → internet`.
+
+### What runs
+
+* **`tailscaled`** — spawned by `tsshd`, brought up once with
+  `tailscale up --advertise-exit-node --hostname=…`. The daemon discovers the
+  tailnet IPv4 with `tailscale ip -4` and uses it as the only bind address for
+  the status API.
+* **Egress tunnel** — `wg-quick up <data_dir>/configs/<location>.conf` and
+  `wg-quick down …` through a `TunnelBackend` abstraction (`WgQuickBackend` is
+  the v1 implementation so a `dausos-cli` backend can be dropped in later).
+* **Firewall** — `tsshd` owns two dedicated iptables chains, `TSSHD-FWD`
+  (filter) and `TSSHD-NAT` (nat), hooked once from `FORWARD`/`POSTROUTING`.
+  Every reconcile flushes and repopulates them, so rules are always idempotent
+  and never duplicated.
+* **Watchdog** — a pure timing decision (unit-tested in `tsshd-core`) observes
+  egress health every `HEALTH_INTERVAL` seconds. After `FAILOVER_AFTER`
+  seconds (default **120 s**) of continuous unhealthiness, `tsshd` restarts the
+  egress tunnel and, when several configs are cached, rotates to the next
+  backup location. A cooldown prevents restart storms.
+
+### Kill switch and bypass
+
+| Situation | `KILL_SWITCH=true` (default) | `KILL_SWITCH=false` |
+|---|---|---|
+| Egress On, tunnel healthy | `active`: tailnet → wg0 NAT | `active`: tailnet → wg0 NAT |
+| Egress On, tunnel down | `blocked`: clients have **no internet** | `bypass`: clients NAT out of `eth0`; warning banner in status |
+| Egress toggled Off | `blocked`: clients have **no internet** | `bypass`: clients NAT out of `eth0`; warning banner in status |
+
+The status API always reports the active mode under `firewall.mode` and puts a
+human-readable warning under `warnings[]`.
+
+## Workspace layout
+
+```
+crates/
+  tsshd-core/   pure logic, zero I/O, unit-tested
+    config       .env / env-var parsing and validation
+    state        state.json schema, toggles, location selection
+    firewall     iptables rule generation as strings (Active/Blocked/Bypass/Off)
+    watchdog     failover timing decisions and rotation
+  tsshd/        the daemon binary
+    daemon       shared state, transitions, firewall reconciliation
+    tailscale    tailscaled child supervisor + `tailscale` CLI helpers
+    egress       wg-quick tunnel backend and health probing
+    api          hyper HTTP/1 JSON API
+setup.sh        idempotent host setup (tailscale, wireguard-tools, unit)
+.env.example    all supported environment variables
+```
+
+## Configuration
+
+Environment variables can be provided in the process environment or an `.env`
+file read from the working directory (or `DOTENV_PATH`). Variables already in
+the environment override `.env` values. Unknown keys are ignored.
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `TS_AUTHKEY` | recommended | — | Tailscale pre-auth key. Omit if `tailscaled` is already logged in or you plan to log in manually via `tailscale up`. |
+| `TS_HOSTNAME` | no | `exitnode` | Hostname shown in the tailnet. |
+| `SURFSHARK_PRIVATE_KEY` | recommended | — | WireGuard private key for the egress configs (surfshark). Never logged. |
+| `KILL_SWITCH` | no | `true` | When true, clients lose internet if the egress tunnel is down or toggled off. |
+| `FAILOVER` | no | `true` | When true, the watchdog restarts the egress tunnel after `FAILOVER_AFTER` seconds unhealthy. |
+| `FAILOVER_AFTER` | no | `120` | Seconds of continuous egress unhealthiness before failover. |
+| `HEALTH_INTERVAL` | no | `10` | Seconds between egress health probes. |
+| `DATA_DIR` | no | `/var/lib/tsshd` | Persistent state: `state.json`, cached configs in `configs/`. |
+| `STATUS_PORT` | no | `8787` | Port for the JSON API (must be ≥ 1024). Bound to the tailnet IPv4 only. |
+| `EGRESS_IFACE` | no | `wg0` | Name of the tunnel interface. |
+| `TAILNET_IFACE` | no | `tailscale0` | Name of the tailnet interface. |
+| `UPSTREAM_IFACE` | no | `eth0` | Internet-facing NIC used when bypassing the tunnel. |
+| `TAILSCALE_BIN` | no | `tailscale` | CLI used for `tailscale ip -4` / `tailscale up`. |
+| `WG_QUICK_BIN` | no | `wg-quick` | WireGuard quick binary. |
+| `RUST_LOG` | no | `info` | Standard tracing filter. Logs are JSON lines on stdout. |
+
+Placeholder values only — never commit real keys.
+
+## Build and test
+
+```bash
+cargo build --workspace
+cargo test --workspace
+```
+
+The unit suites cover:
+
+* config parsing: defaults, booleans, `.env` syntax, port/seconds validation,
+  and the tailnet-only bind address check (`100.64.0.0/10`);
+* state: defaults, egress toggle round-trip, location selection and repair,
+  atomic `state.json` persistence, corrupt-file handling;
+* firewall rule generation for all four modes, interface-name validation, hook
+  and teardown commands;
+* watchdog: the exact 2-minute threshold, streak reset on recovery, cooldown,
+  backup rotation, and reset semantics.
+
+## Setup on the target host (Orange Pi 5, Debian/Ubuntu/Arch family)
+
+```bash
+# 1. Clone and build (on the board or cross-compile aarch64)
+git clone <origin-url> tssh-exitnode
+cd tssh-exitnode
+cargo build --workspace --release
+
+# 2. Run the idempotent setup (installs tailscale + wireguard-tools + unit)
+sudo ./setup.sh --no-start
+
+# 3. Fill in secrets (placeholders, mode 600)
+sudo nano /etc/tsshd.env        # set TS_AUTHKEY, SURFSHARK_PRIVATE_KEY
+sudo chmod 600 /etc/tsshd.env
+
+# 4. Put WireGuard location configs under the data dir
+sudo mkdir -p /var/lib/tsshd/configs
+#   each <id>.conf is a normal wg-quick config, optionally with:
+#   # Name: Tokyo
+#   # Country: JP
+
+# 5. Start and inspect logs (JSON lines)
+sudo systemctl enable --now tsshd
+journalctl -u tsshd -f
+```
+
+`tsshd install` (built into the binary) does the same steps from Rust when you
+prefer a single binary. Both paths are idempotent.
+
+### Tailnet side
+
+1. In the Tailscale admin generate a reusable pre-auth key (tag it, e.g.
+   `tag:exit-node`, and add it to `autoApprovers.exitNode`).
+2. Approve the exit node in the admin console if your ACLs require it.
+3. On client devices choose **Use exit node → `exitnode`** (or your `TS_HOSTNAME`).
+
+## Status API (tailnet only)
+
+The listener refuses any address outside `100.64.0.0/10` and never binds
+`0.0.0.0`. Identity-based auth is out of scope for v1.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/` or `/status` | Full status: egress mode, tunnel/tailscale phases, firewall mode, failover counters, locations, warnings. |
+| GET | `/healthz` | Minimal liveness document. |
+| GET | `/locations` | List cached location configs and the active one. |
+| POST | `/toggle` | Toggle egress `on` ↔ `off` (persisted). |
+| POST | `/egress/on` / `/egress/off` | Explicitly set egress mode. |
+| POST | `/locations/<id>` | Switch active location; restarts the tunnel when egress is on. |
+| POST | `/restart` | Restart the egress tunnel now. |
+| POST | `/refresh` | Rescan `<data_dir>/configs/` for location files. |
+
+Example (from a tailnet client):
+
+```bash
+curl http://<tailnet-ip>:8787/status
+curl -X POST http://<tailnet-ip>:8787/toggle
+curl -X POST http://<tailnet-ip>:8787/locations/tokyo
+```
+
+### Persisted data
+
+* `<DATA_DIR>/state.json` — egress toggle, last location, location list, bypass
+  warning flag (atomic write via temp file + rename).
+* `<DATA_DIR>/configs/<id>.conf` — cached WireGuard configs. `surface`
+  `# Name:` / `# Country:` comments are displayed by the API.
+
+## Verification checklist
+
+Adapted from the reference project's manual checklist:
+
+- [ ] `cargo test --workspace` passes and `cargo build --workspace` is clean.
+- [ ] `tsshd validate-config` prints the resolved configuration without secrets.
+- [ ] First boot with real credentials: `journalctl -u tsshd -f` shows JSON
+      `state_change` events for `tailscaled`, `tailscale`, `egress`, and
+      `firewall`.
+- [ ] `tailscale status` on a client shows the exit node online and
+      `tailscale ping <exit-node>` reports `via DIRECT` (a relayed path can be
+      UDP/firewall-limited).
+- [ ] Client set to "Use exit node = `exitnode`" → `curl ifconfig.io` returns a
+      Surfshark egress IP.
+- [ ] Switch location via `POST /locations/<id>` → public IP changes (restart
+      happens immediately).
+- [ ] Toggle off (`POST /toggle` or `/egress/off`) with `KILL_SWITCH=true` →
+      exit-node client loses internet; `/status` shows `firewall.mode=blocked`.
+- [ ] Toggle off with `KILL_SWITCH=false` → client keeps internet through the
+      upstream NIC and `/status` shows `bypass_warning=true` plus a red banner
+      warning in `warnings[]`.
+- [ ] Force the tunnel down (e.g. `ip link set wg0 down` or block UDP outbound)
+      → after `FAILOVER_AFTER` seconds `/status` shows the watchdog restarting
+      the tunnel and rotating to the next cached location.
+- [ ] Reboot the host → Tailscale identity and the egress toggle/location are
+      restored from `state.json` and cached configs remain intact.
+
+## Operations
+
+```bash
+# logs (structured JSON on stdout)
+journalctl -u tsshd -f
+
+# validate configuration
+sudo -E tsshd validate-config
+
+# switch to off / on without HTTP
+curl -X POST http://<tailnet-ip>:8787/egress/off
+
+# reset state (after stopping the service)
+sudo systemctl stop tsshd
+sudo rm -rf /var/lib/tsshd/state.json
+```
+
+### Troubleshooting
+
+* **API unreachable** — check `tailscale ip -4` works and the bind line in
+  `journalctl -u tsshd` names the `100.x.y.z` address, not `0.0.0.0`. The
+  daemon refuses to bind anything outside `100.64.0.0/10`.
+* **Tunnel never comes up** — `wg-quick up <config>` errors are logged with
+  `stderr`; verify the config is a valid `[Interface]`/`[Peer]` wg-quick file
+  and the egress NIC name matches `EGRESS_IFACE`.
+* **No internet for clients after toggle off** — expected when
+  `KILL_SWITCH=true`; set `KILL_SWITCH=false` to allow direct upstream bypass
+  (a warning banner appears).
+* **Frequent restarts** — the watchdog enforces a cooldown; inspect
+  `tailscale.failover.restarts` and `tunnel.last_error` in `/status`.
+
+## License
+
+MIT
