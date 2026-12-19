@@ -1,8 +1,14 @@
 //! Egress tunnel supervisor: `wg-quick up/down` with health probing.
+//!
+//! `wg-quick` takes the kernel interface name from the config *file name*
+//! (and `wg setconf` rejects a `Name =` key), so a location is never handed to
+//! `wg-quick` directly: [`Egress::up`] stages it as `<EGRESS_IFACE>.conf` and
+//! the resulting device is always exactly `EGRESS_IFACE`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::Context;
 use tsshd_core::{Location, TunnelPhase};
 
 use crate::cmd;
@@ -74,15 +80,23 @@ pub struct Probe {
 pub struct Egress {
     pub iface: String,
     pub backend: Box<dyn TunnelBackend>,
+    /// Directory the active location config is staged into under the name
+    /// `<iface>.conf`.
+    stage_dir: PathBuf,
     status: EgressStatus,
     loaded_config: Option<PathBuf>,
     loaded_location: Option<String>,
 }
 
 impl Egress {
-    pub fn new(iface: impl Into<String>, backend: Box<dyn TunnelBackend>) -> Self {
+    pub fn new(
+        iface: impl Into<String>,
+        stage_dir: impl Into<PathBuf>,
+        backend: Box<dyn TunnelBackend>,
+    ) -> Self {
         Egress {
             iface: iface.into(),
+            stage_dir: stage_dir.into(),
             backend,
             status: EgressStatus::default(),
             loaded_config: None,
@@ -171,16 +185,31 @@ impl Egress {
     }
 
     /// Bring a location up (tearing down any previous one first).
+    ///
+    /// `wg-quick` names the kernel device after the config *filename*, so the
+    /// selected config is first staged as `<iface>.conf`; the device is then
+    /// always the interface name the daemon probes and the firewall matches.
     pub async fn up(&mut self, config_path: &Path, location_id: &str) -> anyhow::Result<()> {
         let _ = self.down().await;
         let previous = self.status.phase;
         self.status.phase = TunnelPhase::Starting;
         self.status.active_location = Some(location_id.to_string());
-        let (bin, args) = self.backend.up_cmd(&self.iface, config_path);
+        let staged = match self.stage_config(config_path).await {
+            Ok(path) => path,
+            Err(error) => {
+                self.status.phase = TunnelPhase::Down;
+                self.status.last_error = Some(error.to_string());
+                self.loaded_config = None;
+                self.loaded_location = None;
+                tracing::error!(target: "tsshd::egress", event = "state_change", component = "egress", from = "starting", to = "down", location = location_id, %error, "could not stage tunnel config");
+                return Err(error);
+            }
+        };
+        let (bin, args) = self.backend.up_cmd(&self.iface, &staged);
         tracing::info!(target: "tsshd::egress", event = "state_change", component = "egress", backend = self.backend.name(), from = previous.as_str(), to = "starting", location = location_id, bin = %bin, ?args, "bringing egress tunnel up");
         match cmd::run(&bin, &args).await {
             Ok(out) if out.success => {
-                self.loaded_config = Some(config_path.to_path_buf());
+                self.loaded_config = Some(staged);
                 self.loaded_location = Some(location_id.to_string());
                 self.status.interface_present = true;
                 self.status.consecutive_failures = 0;
@@ -209,6 +238,9 @@ impl Egress {
                     ],
                 )
                 .await;
+                // The staged copy holds the private key and is only needed for
+                // this attempt; do not leave it behind on failure.
+                let _ = tokio::fs::remove_file(&staged).await;
                 tracing::error!(target: "tsshd::egress", event = "state_change", component = "egress", from = "starting", to = "down", location = location_id, stderr = %out.combined(), "egress tunnel failed to come up");
                 anyhow::bail!("{} up failed: {}", self.backend.name(), out.combined())
             }
@@ -217,6 +249,7 @@ impl Egress {
                 self.status.last_error = Some(error.to_string());
                 self.loaded_config = None;
                 self.loaded_location = None;
+                let _ = tokio::fs::remove_file(&staged).await;
                 tracing::error!(target: "tsshd::egress", event = "state_change", component = "egress", from = "starting", to = "down", location = location_id, %error, "could not spawn tunnel up command");
                 Err(anyhow::anyhow!(
                     "{0} up could not spawn: {1}",
@@ -257,8 +290,43 @@ impl Egress {
         self.status.phase = TunnelPhase::Stopped;
         self.status.interface_present = false;
         self.status.consecutive_failures = 0;
+        // The staged copy holds the private key; it is no longer needed.
+        let _ = tokio::fs::remove_file(&config).await;
         tracing::info!(target: "tsshd::egress", event = "state_change", component = "egress", from = "up", to = "stopped", "egress tunnel stopped");
         Ok(())
+    }
+
+    /// Copy `config_path` to `<stage_dir>/<iface>.conf` so `wg-quick` creates a
+    /// device named exactly `iface`: it takes the interface name from the file
+    /// name, and any `[Interface] Name =` key is rejected by `wg setconf`.
+    async fn stage_config(&self, config_path: &Path) -> anyhow::Result<PathBuf> {
+        let content = tokio::fs::read(config_path)
+            .await
+            .with_context(|| format!("read tunnel config {}", config_path.display()))?;
+        tokio::fs::create_dir_all(&self.stage_dir)
+            .await
+            .with_context(|| format!("create {}", self.stage_dir.display()))?;
+        let staged = self.stage_dir.join(format!("{}.conf", self.iface));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The staged config contains the private key; keep it owner-only.
+            std::fs::set_permissions(&self.stage_dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("chmod 700 {}", self.stage_dir.display()))?;
+            tokio::fs::write(&staged, &content)
+                .await
+                .with_context(|| format!("write {}", staged.display()))?;
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 600 {}", staged.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::fs::write(&staged, &content)
+                .await
+                .with_context(|| format!("write {}", staged.display()))?;
+        }
+        tracing::info!(target: "tsshd::egress", source = %config_path.display(), staged = %staged.display(), "staged tunnel config under the egress interface name");
+        Ok(staged)
     }
 
     /// Stop the tunnel only if its backend was ever loaded.

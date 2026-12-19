@@ -102,6 +102,7 @@ impl Daemon {
         });
         let egress = Egress::new(
             cfg.egress_iface.clone(),
+            cfg.data_dir.join("run"),
             Box::new(WgQuickBackend {
                 wg_quick_bin: cfg.wg_quick_bin.clone(),
             }),

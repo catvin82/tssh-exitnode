@@ -34,9 +34,13 @@ Traffic flow: `client → tailscale0 → iptables FORWARD/NAT → wg0 → intern
   `tailscale up --advertise-exit-node --hostname=…`. The daemon discovers the
   tailnet IPv4 with `tailscale ip -4` and uses it as the only bind address for
   the status API.
-* **Egress tunnel** — `wg-quick up <data_dir>/configs/<location>.conf` and
-  `wg-quick down …` through a `TunnelBackend` abstraction (`WgQuickBackend` is
-  the v1 implementation so a `dausos-cli` backend can be dropped in later).
+* **Egress tunnel** — `wg-quick up/down` through a `TunnelBackend`
+  abstraction (`WgQuickBackend` is the v1 implementation so a `dausos-cli`
+  backend can be dropped in later). `wg-quick` names the kernel device after
+  the config *file name*, so before every `up` the selected
+  `<data_dir>/configs/<location>.conf` is staged (mode 0600) as
+  `<data_dir>/run/<EGRESS_IFACE>.conf`; the device is therefore always exactly
+  `EGRESS_IFACE` (default `wg0`), whatever the location file is called.
 * **Firewall** — `tsshd` owns two dedicated iptables chains, `TSSHD-FWD`
   (filter) and `TSSHD-NAT` (nat), hooked once from `FORWARD`/`POSTROUTING`.
   Every reconcile flushes and repopulates them, so rules are always idempotent
@@ -93,7 +97,7 @@ the environment override `.env` values. Unknown keys are ignored.
 | `HEALTH_INTERVAL` | no | `10` | Seconds between egress health probes. |
 | `DATA_DIR` | no | `/var/lib/tsshd` | Persistent state: `state.json`, cached configs in `configs/`. |
 | `STATUS_PORT` | no | `8787` | Port for the JSON API (must be ≥ 1024). Bound to the tailnet IPv4 only. |
-| `EGRESS_IFACE` | no | `wg0` | Name of the tunnel interface. |
+| `EGRESS_IFACE` | no | `wg0` | Name of the tunnel interface (the actual kernel device; configs are staged as `<EGRESS_IFACE>.conf` before `wg-quick up`). |
 | `TAILNET_IFACE` | no | `tailscale0` | Name of the tailnet interface. |
 | `UPSTREAM_IFACE` | no | `eth0` | Internet-facing NIC used when bypassing the tunnel. |
 | `TAILSCALE_BIN` | no | `tailscale` | CLI used for `tailscale ip -4` / `tailscale up`. |
@@ -137,7 +141,8 @@ sudo chmod 600 /etc/tsshd.env
 
 # 4. Put WireGuard location configs under the data dir
 sudo mkdir -p /var/lib/tsshd/configs
-#   each <id>.conf is a normal wg-quick config, optionally with:
+#   each <id>.conf is a plain wg-quick config (no `Name =` key in [Interface]),
+#   optionally with comment headers shown by the API:
 #   # Name: Tokyo
 #   # Country: JP
 
@@ -184,8 +189,13 @@ curl -X POST http://<tailnet-ip>:8787/locations/tokyo
 
 * `<DATA_DIR>/state.json` — egress toggle, last location, location list, bypass
   warning flag (atomic write via temp file + rename).
-* `<DATA_DIR>/configs/<id>.conf` — cached WireGuard configs. `surface`
-  `# Name:` / `# Country:` comments are displayed by the API.
+* `<DATA_DIR>/configs/<id>.conf` — cached WireGuard configs, kept in
+  original (owner-only) form; `# Name:` / `# Country:` comments are displayed
+  by the API.
+* `<DATA_DIR>/run/<EGRESS_IFACE>.conf` — transient staged copy of the active
+  location, created on `up` and removed on `down`/shutdown. Holding the
+  private key, it is mode 0600 inside a 0700 directory. Do not edit it: it is
+  overwritten on every tunnel start.
 
 ## Verification checklist
 
@@ -236,9 +246,21 @@ sudo rm -rf /var/lib/tsshd/state.json
 * **API unreachable** — check `tailscale ip -4` works and the bind line in
   `journalctl -u tsshd` names the `100.x.y.z` address, not `0.0.0.0`. The
   daemon refuses to bind anything outside `100.64.0.0/10`.
-* **Tunnel never comes up** — `wg-quick up <config>` errors are logged with
-  `stderr`; verify the config is a valid `[Interface]`/`[Peer]` wg-quick file
-  and the egress NIC name matches `EGRESS_IFACE`.
+* **Tunnel never comes up** — `wg-quick up <DATA_DIR>/run/<EGRESS_IFACE>.conf`
+  errors are logged with `stderr`; run `tsshd validate-config` to check the
+  cached configs. Every `configs/*.conf` must be a plain `[Interface]`/`[Peer]`
+  wg-quick file. **Do not put `Name = wg0` (or any `Name =` key) in
+  `[Interface]`**: `wg-quick` does not understand it and forwards it to
+  `wg setconf`, which fails with `Line unrecognized`, so the tunnel never
+  comes up. The interface name is not read from the file; the daemon stages
+  the selected config as `<EGRESS_IFACE>.conf`, so the device is always named
+  `EGRESS_IFACE` (default `wg0`). Only if you run `wg-quick` on a cached file
+  by hand is the device named after that file (`tokyo.conf` → interface
+  `tokyo`) — and that interface is not the one `tsshd` probes or routes.
+* **Status shows `phase=down` / firewall `blocked` while a tunnel exists** —
+  check that `EGRESS_IFACE` names the device `tsshd` staged
+  (`ip link show dev <EGRESS_IFACE>`); an interface created out-of-band under
+  another name (for example `tokyo`) is ignored by the probe and firewall.
 * **No internet for clients after toggle off** — expected when
   `KILL_SWITCH=true`; set `KILL_SWITCH=false` to allow direct upstream bypass
   (a warning banner appears).

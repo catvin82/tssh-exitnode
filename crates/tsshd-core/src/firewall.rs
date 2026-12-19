@@ -57,6 +57,42 @@ pub fn valid_iface_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Value of an explicit `Name = <x>` key inside the `[Interface]` section of
+/// a wg-quick config, if any.
+///
+/// `wg-quick` does not understand this key: it derives the kernel device name
+/// from the config *file name* and forwards the rest of `[Interface]` to
+/// `wg setconf`, which rejects `Name` with "Line unrecognized". `tsshd` itself
+/// stages every config as `<EGRESS_IFACE>.conf`; this helper only lets
+/// `validate-config` and the daemon warn about configs that would fail to load.
+/// Commented lines such as `# Name: Tokyo` are ignored.
+pub fn config_iface_name(config_text: &str) -> Option<String> {
+    let mut in_interface = false;
+    for raw in config_text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_interface = line.eq_ignore_ascii_case("[interface]");
+            continue;
+        }
+        if !in_interface {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("Name") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Generated rule arguments, one string per rule, already scoped to a chain.
 /// Each string starts with `-A <CHAIN>` and can be passed to `iptables -t
 /// <filter|nat>` as space-separated argv (no value contains whitespace).
@@ -343,6 +379,28 @@ mod tests {
             "TSSHD-NAT".into()
         ]));
         assert_eq!(forwarding_sysctl(), ("net.ipv4.ip_forward", "1"));
+    }
+
+    #[test]
+    fn config_iface_name_reads_uncommented_name_in_interface_section() {
+        let text = "[Interface]\nPrivateKey = abc\nName = wg0\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = def\n";
+        assert_eq!(config_iface_name(text).as_deref(), Some("wg0"));
+        let text = "[Interface]\n  name =  wg9  \n";
+        assert_eq!(config_iface_name(text).as_deref(), Some("wg9"));
+    }
+
+    #[test]
+    fn config_iface_name_is_none_when_absent_commented_or_outside_interface() {
+        let absent =
+            "[Interface]\nPrivateKey = abc\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = def\n";
+        assert_eq!(config_iface_name(absent), None);
+        let commented = "[Interface]\n# Name = wg0\n# Name: Tokyo\nPrivateKey = abc\n";
+        assert_eq!(config_iface_name(commented), None);
+        let inline = "[Interface]\nPrivateKey = abc # Name = wg0\n";
+        assert_eq!(config_iface_name(inline), None);
+        let in_peer = "[Interface]\nPrivateKey = abc\n[Peer]\nName = wg0\n";
+        assert_eq!(config_iface_name(in_peer), None);
+        assert_eq!(config_iface_name(""), None);
     }
 
     #[test]

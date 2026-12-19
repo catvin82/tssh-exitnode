@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
         "run" | "daemon" => run().await,
         "install" => install(args.collect()),
         "generate-key" => generate_key().await,
-        "validate-config" => validate_config(),
+        "validate-config" => validate_config().await,
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
@@ -74,9 +74,9 @@ fn load_config() -> anyhow::Result<Config> {
     Config::load(dotenv.as_deref()).map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))
 }
 
-fn validate_config() -> anyhow::Result<()> {
+async fn validate_config() -> anyhow::Result<()> {
     let cfg = load_config()?;
-    println!("configuration OK");
+    println!("configuration:");
     println!("  data_dir:       {}", cfg.data_dir.display());
     println!("  status_port:    {}", cfg.status_port);
     println!("  kill_switch:    {}", cfg.kill_switch);
@@ -87,7 +87,100 @@ fn validate_config() -> anyhow::Result<()> {
     println!("  egress_iface:   {}", cfg.egress_iface);
     println!("  tailnet_iface:  {}", cfg.tailnet_iface);
     println!("  upstream_iface: {}", cfg.upstream_iface);
+    let mut problems = 0usize;
+    if !tsshd_core::firewall::valid_iface_name(&cfg.egress_iface) {
+        problems += 1;
+        println!(
+            "  WARNING: EGRESS_IFACE '{}' is not a valid Linux interface name (1-15 chars of [A-Za-z0-9_.-], not starting with '-'); tsshd run will refuse to start",
+            cfg.egress_iface
+        );
+    }
+    // wg-quick names the kernel device after the config file name, so tsshd
+    // stages every selected config as <EGRESS_IFACE>.conf. The location file
+    // names themselves are free-form; check each config for what would really
+    // make wg-quick / wg setconf fail instead.
+    let configs_dir = cfg.configs_dir();
+    match std::fs::read_dir(&configs_dir) {
+        Ok(entries) => {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("conf"))
+                .collect();
+            paths.sort();
+            if tsshd_core::firewall::valid_iface_name(&cfg.egress_iface) {
+                println!(
+                    "  configs:        {} found in {} (staged on up as {} -> interface {})",
+                    paths.len(),
+                    configs_dir.display(),
+                    cfg.data_dir
+                        .join("run")
+                        .join(format!("{}.conf", cfg.egress_iface))
+                        .display(),
+                    cfg.egress_iface
+                );
+            } else {
+                println!(
+                    "  configs:        {} found in {}",
+                    paths.len(),
+                    configs_dir.display()
+                );
+            }
+            for path in paths {
+                let content = match std::fs::read_to_string(&path) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        problems += 1;
+                        println!("  WARNING: {}: cannot read: {error}", path.display());
+                        continue;
+                    }
+                };
+                for warning in config_warnings(&content, &cfg.egress_iface) {
+                    problems += 1;
+                    println!("  WARNING: {}: {warning}", path.display());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "  configs:        {} does not exist yet (no WireGuard location configs cached)",
+                configs_dir.display()
+            );
+        }
+        Err(error) => {
+            problems += 1;
+            println!("  WARNING: cannot read {}: {error}", configs_dir.display());
+        }
+    }
+    if problems == 0 {
+        println!("configuration OK");
+    } else {
+        println!("{problems} problem(s) found; fix the warnings above");
+    }
     Ok(())
+}
+
+/// Return human-readable problems that would make a location config fail to
+/// load through wg-quick/wg. Empty when the config looks usable.
+fn config_warnings(content: &str, egress_iface: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let has_section = |name: &str| {
+        content
+            .lines()
+            .any(|line| line.trim().eq_ignore_ascii_case(name))
+    };
+    if !has_section("[Interface]") {
+        warnings.push("missing [Interface] section".to_string());
+    }
+    if !has_section("[Peer]") {
+        warnings.push("missing [Peer] section".to_string());
+    }
+    if let Some(name) = tsshd_core::firewall::config_iface_name(content) {
+        warnings.push(format!(
+            "remove `Name = {name}` from [Interface]: wg-quick ignores it and passes it to wg, which rejects the file (Line unrecognized). The tunnel interface is EGRESS_IFACE={egress_iface}; nothing needs to be set in the file"
+        ));
+    }
+    warnings
 }
 
 async fn generate_key() -> anyhow::Result<()> {
