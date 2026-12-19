@@ -1,0 +1,23 @@
+[package]
+name = "tsshd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Control daemon for a tailscale + Surfshark WireGuard exit node"
+
+[[bin]]
+name = "tsshd"
+path = "src/main.rs"
+
+[dependencies]
+tsshd-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+anyhow = { workspace = true }
