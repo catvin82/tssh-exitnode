@@ -1,6 +1,6 @@
 //! Egress tunnel supervisor: `wg-quick up/down` with health probing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tsshd_core::{Location, TunnelPhase};
@@ -9,8 +9,8 @@ use crate::cmd;
 
 /// How the tunnel is brought up/down. WireGuard via `wg-quick` in v1.
 pub trait TunnelBackend: Send + Sync {
-    fn up_cmd(&self, iface: &str, config: &PathBuf) -> (String, Vec<String>);
-    fn down_cmd(&self, iface: &str, config: &PathBuf) -> (String, Vec<String>);
+    fn up_cmd(&self, iface: &str, config: &Path) -> (String, Vec<String>);
+    fn down_cmd(&self, iface: &str, config: &Path) -> (String, Vec<String>);
     fn name(&self) -> &'static str;
 }
 
@@ -20,11 +20,17 @@ pub struct WgQuickBackend {
 }
 
 impl TunnelBackend for WgQuickBackend {
-    fn up_cmd(&self, _iface: &str, config: &PathBuf) -> (String, Vec<String>) {
-        (self.wg_quick_bin.clone(), vec!["up".into(), config.display().to_string()])
+    fn up_cmd(&self, _iface: &str, config: &Path) -> (String, Vec<String>) {
+        (
+            self.wg_quick_bin.clone(),
+            vec!["up".into(), config.display().to_string()],
+        )
     }
-    fn down_cmd(&self, _iface: &str, config: &PathBuf) -> (String, Vec<String>) {
-        (self.wg_quick_bin.clone(), vec!["down".into(), config.display().to_string()])
+    fn down_cmd(&self, _iface: &str, config: &Path) -> (String, Vec<String>) {
+        (
+            self.wg_quick_bin.clone(),
+            vec!["down".into(), config.display().to_string()],
+        )
     }
     fn name(&self) -> &'static str {
         "wg-quick"
@@ -53,6 +59,15 @@ impl Default for EgressStatus {
             restarts: 0,
         }
     }
+}
+
+/// Outcome of one liveness probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probe {
+    /// The tunnel interface exists in the kernel.
+    pub present: bool,
+    /// Interface exists and WireGuard reports a configured peer.
+    pub healthy: bool,
 }
 
 /// Owns the currently loaded location and performs tunnel lifecycle actions.
@@ -91,46 +106,59 @@ impl Egress {
         )
     }
 
-    /// Liveness probe: interface exists and a handshake/peer is reachable via
-    /// `wg show <iface>`. When `wg` is unavailable we fall back to interface
-    /// presence only.
-    pub async fn probe(&self) -> bool {
+    /// Liveness probe: does the interface exist and does WireGuard report a
+    /// configured peer? Interface presence alone is not health: a wg device
+    /// can exist with a dead handshake (that is `Degraded`, which the kill
+    /// switch treats as down).
+    pub async fn probe(&self) -> Probe {
         let present = self.interface_present().await;
         if !present {
-            return false;
+            return Probe {
+                present: false,
+                healthy: false,
+            };
         }
         match cmd::run("wg", &["show".into(), self.iface.clone()]).await {
             Ok(out) if out.success => {
-                // `wg show` succeeds only when the device is a live WireGuard
-                // interface; a non-empty peer table indicates configuration.
                 let has_peer = out.stdout.contains("peer:");
                 if !has_peer {
-                    tracing::debug!(target: "tsshd::egress", "wg show returned no peers yet");
+                    tracing::debug!(target: "tsshd::egress", iface = %self.iface, "wg show returned no peers yet");
                 }
-                has_peer
+                Probe {
+                    present: true,
+                    healthy: has_peer,
+                }
             }
-            Ok(_) => false,
-            Err(_) => present,
+            // `wg show` ran but failed: a present interface without a
+            // readable WireGuard device is not healthy.
+            Ok(_) => Probe {
+                present: true,
+                healthy: false,
+            },
+            // Only when the `wg` binary itself cannot be spawned do we fall
+            // back to interface presence as the sole signal.
+            Err(_) => Probe {
+                present: true,
+                healthy: true,
+            },
         }
     }
 
     /// Record a probe result and update the phase.
-    pub fn record_probe(&mut self, healthy: bool) -> TunnelPhase {
+    pub fn record_probe(&mut self, present: bool, healthy: bool) -> TunnelPhase {
         let previous = self.status.phase;
+        self.status.interface_present = present;
         if self.loaded_config.is_none() {
             self.status.phase = TunnelPhase::Stopped;
-            self.status.interface_present = false;
             return self.status.phase;
         }
-        self.status.interface_present = healthy || self.status.interface_present;
         if healthy {
             self.status.consecutive_failures = 0;
             self.status.phase = TunnelPhase::Up;
             self.status.last_error = None;
         } else {
             self.status.consecutive_failures = self.status.consecutive_failures.saturating_add(1);
-            self.status.interface_present = self.interface_present_sync();
-            self.status.phase = if self.status.interface_present {
+            self.status.phase = if present {
                 TunnelPhase::Degraded
             } else {
                 TunnelPhase::Down
@@ -142,12 +170,8 @@ impl Egress {
         self.status.phase
     }
 
-    fn interface_present_sync(&self) -> bool {
-        self.status.interface_present
-    }
-
     /// Bring a location up (tearing down any previous one first).
-    pub async fn up(&mut self, config_path: &PathBuf, location_id: &str) -> anyhow::Result<()> {
+    pub async fn up(&mut self, config_path: &Path, location_id: &str) -> anyhow::Result<()> {
         let _ = self.down().await;
         let previous = self.status.phase;
         self.status.phase = TunnelPhase::Starting;
@@ -156,7 +180,7 @@ impl Egress {
         tracing::info!(target: "tsshd::egress", event = "state_change", component = "egress", backend = self.backend.name(), from = previous.as_str(), to = "starting", location = location_id, bin = %bin, ?args, "bringing egress tunnel up");
         match cmd::run(&bin, &args).await {
             Ok(out) if out.success => {
-                self.loaded_config = Some(config_path.clone());
+                self.loaded_config = Some(config_path.to_path_buf());
                 self.loaded_location = Some(location_id.to_string());
                 self.status.interface_present = true;
                 self.status.consecutive_failures = 0;
@@ -173,6 +197,18 @@ impl Egress {
                 self.status.last_error = Some(out.combined());
                 self.loaded_config = None;
                 self.loaded_location = None;
+                // A failed `wg-quick up` can leave a half-configured link
+                // behind; remove it so the next attempt starts clean.
+                let _ = cmd::run(
+                    "ip",
+                    &[
+                        "link".into(),
+                        "delete".into(),
+                        "dev".into(),
+                        self.iface.clone(),
+                    ],
+                )
+                .await;
                 tracing::error!(target: "tsshd::egress", event = "state_change", component = "egress", from = "starting", to = "down", location = location_id, stderr = %out.combined(), "egress tunnel failed to come up");
                 anyhow::bail!("{} up failed: {}", self.backend.name(), out.combined())
             }
@@ -182,7 +218,11 @@ impl Egress {
                 self.loaded_config = None;
                 self.loaded_location = None;
                 tracing::error!(target: "tsshd::egress", event = "state_change", component = "egress", from = "starting", to = "down", location = location_id, %error, "could not spawn tunnel up command");
-                Err(anyhow::anyhow!("{0} up could not spawn: {1}", self.backend.name(), error))
+                Err(anyhow::anyhow!(
+                    "{0} up could not spawn: {1}",
+                    self.backend.name(),
+                    error
+                ))
             }
         }
     }
@@ -199,7 +239,16 @@ impl Egress {
             Ok(out) if out.success => {}
             Ok(out) => {
                 tracing::warn!(target: "tsshd::egress", stderr = %out.combined(), "tunnel down command failed; forcing interface link delete");
-                let _ = cmd::run("ip", &["link".into(), "delete".into(), "dev".into(), self.iface.clone()]).await;
+                let _ = cmd::run(
+                    "ip",
+                    &[
+                        "link".into(),
+                        "delete".into(),
+                        "dev".into(),
+                        self.iface.clone(),
+                    ],
+                )
+                .await;
             }
             Err(error) => {
                 tracing::warn!(target: "tsshd::egress", %error, "could not spawn tunnel down command");
@@ -232,7 +281,13 @@ impl Egress {
         }
         paths.sort();
         for path in paths {
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
             let content = match tokio::fs::read_to_string(&path).await {
                 Ok(c) => c,
                 Err(error) => {
@@ -242,14 +297,33 @@ impl Egress {
             };
             let name = content
                 .lines()
-                .find_map(|l| l.trim().strip_prefix("# Name:").map(|s| s.trim().to_string()))
-                .or_else(|| content.lines().find_map(|l| l.trim().strip_prefix("# Name =").map(|s| s.trim().to_string())))
+                .find_map(|l| {
+                    l.trim()
+                        .strip_prefix("# Name:")
+                        .map(|s| s.trim().to_string())
+                })
+                .or_else(|| {
+                    content.lines().find_map(|l| {
+                        l.trim()
+                            .strip_prefix("# Name =")
+                            .map(|s| s.trim().to_string())
+                    })
+                })
                 .unwrap_or_else(|| id.clone());
             let country = content
                 .lines()
-                .find_map(|l| l.trim().strip_prefix("# Country:").map(|s| s.trim().to_string()))
+                .find_map(|l| {
+                    l.trim()
+                        .strip_prefix("# Country:")
+                        .map(|s| s.trim().to_string())
+                })
                 .filter(|s| !s.is_empty());
-            out.push(Location { id, name, country, config: content });
+            out.push(Location {
+                id,
+                name,
+                country,
+                config: content,
+            });
         }
         out
     }

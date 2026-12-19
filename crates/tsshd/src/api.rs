@@ -45,7 +45,10 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> Response<Fu
 /// Route one request. Exposed for unit testing with a fake daemon-free core
 /// is not trivial; routing is therefore kept tiny and the handlers only call
 /// public `Daemon` methods.
-pub async fn handle(daemon: &Arc<Daemon>, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+pub async fn handle(
+    daemon: &Arc<Daemon>,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let response = route(daemon, &method, &path).await;
@@ -62,19 +65,34 @@ async fn route(daemon: &Arc<Daemon>, method: &Method, path: &str) -> Response<Fu
         ("POST", "/egress/on") | ("POST", "/egress/off") => true,
         ("POST", "/restart") | ("POST", "/refresh") => true,
         ("POST", p) if p.starts_with("/locations/") => true,
-        (_, "/") | (_, "/status") | (_, "/locations") | (_, "/toggle") | (_, "/egress/on") | (_, "/egress/off") | (_, "/restart") | (_, "/refresh") => {
+        (_, "/")
+        | (_, "/status")
+        | (_, "/locations")
+        | (_, "/toggle")
+        | (_, "/egress/on")
+        | (_, "/egress/off")
+        | (_, "/restart")
+        | (_, "/refresh") => {
             return error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         }
         ("POST", p) if p.starts_with("/locations/") => {
             return error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         }
-        _ => return error_response(StatusCode::NOT_FOUND, format!("no such endpoint: {} {path}", method.as_str())),
+        _ => {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                format!("no such endpoint: {} {path}", method.as_str()),
+            )
+        }
     };
     let _ = allowed;
     match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/status") => {
             let snapshot = daemon.snapshot().await;
-            json_response(StatusCode::OK, serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})))
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})),
+            )
         }
         ("GET", "/healthz") => json_response(
             StatusCode::OK,
@@ -85,32 +103,50 @@ async fn route(daemon: &Arc<Daemon>, method: &Method, path: &str) -> Response<Fu
         ),
         ("GET", "/locations") => {
             let snapshot = daemon.snapshot().await;
-            json_response(StatusCode::OK, json!({"ok": true, "active": snapshot.active_location, "locations": snapshot.locations}))
+            json_response(
+                StatusCode::OK,
+                json!({"ok": true, "active": snapshot.active_location, "locations": snapshot.locations}),
+            )
         }
         ("POST", "/toggle") => {
             let snapshot = daemon.toggle_egress().await;
             tracing::info!(target: "tsshd::api", action = "toggle", egress = snapshot.egress, "request applied");
-            json_response(StatusCode::OK, serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})))
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})),
+            )
         }
         ("POST", "/egress/on") => {
             let snapshot = daemon.set_egress(EgressMode::On).await;
             tracing::info!(target: "tsshd::api", action = "egress_on", egress = snapshot.egress, "request applied");
-            json_response(StatusCode::OK, serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})))
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})),
+            )
         }
         ("POST", "/egress/off") => {
             let snapshot = daemon.set_egress(EgressMode::Off).await;
             tracing::info!(target: "tsshd::api", action = "egress_off", egress = snapshot.egress, "request applied");
-            json_response(StatusCode::OK, serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})))
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})),
+            )
         }
         ("POST", "/restart") => {
             let snapshot = daemon.restart_egress().await;
             tracing::info!(target: "tsshd::api", action = "restart", "request applied");
-            json_response(StatusCode::OK, serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})))
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})),
+            )
         }
         ("POST", "/refresh") => {
             let snapshot = daemon.refresh_locations().await;
             tracing::info!(target: "tsshd::api", action = "refresh", count = snapshot.locations.len(), "request applied");
-            json_response(StatusCode::OK, serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})))
+            json_response(
+                StatusCode::OK,
+                serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})),
+            )
         }
         ("POST", p) if p.starts_with("/locations/") => {
             let id = p.trim_start_matches("/locations/");
@@ -120,7 +156,10 @@ async fn route(daemon: &Arc<Daemon>, method: &Method, path: &str) -> Response<Fu
             match daemon.select_location(id).await {
                 Ok(snapshot) => {
                     tracing::info!(target: "tsshd::api", action = "select_location", location = id, "request applied");
-                    json_response(StatusCode::OK, serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})))
+                    json_response(
+                        StatusCode::OK,
+                        serde_json::to_value(snapshot).unwrap_or_else(|_| json!({"ok": true})),
+                    )
                 }
                 Err(error) => error_response(StatusCode::NOT_FOUND, error),
             }
@@ -130,7 +169,11 @@ async fn route(daemon: &Arc<Daemon>, method: &Method, path: &str) -> Response<Fu
 }
 
 /// Serve the API on an already-bound tailnet-only listener until shutdown.
-pub async fn serve(listener: tokio::net::TcpListener, daemon: Arc<Daemon>, bind_addr: SocketAddr) -> anyhow::Result<()> {
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    daemon: Arc<Daemon>,
+    bind_addr: SocketAddr,
+) -> anyhow::Result<()> {
     tracing::info!(target: "tsshd::api", event = "state_change", component = "http", to = "listening", %bind_addr, "status API listening on tailnet IP only");
     loop {
         let (stream, peer) = match listener.accept().await {

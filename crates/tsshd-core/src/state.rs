@@ -35,17 +35,22 @@ impl TunnelPhase {
         }
     }
 
-    /// Whether the interface is considered usable for forwarding.
+    /// Whether the tunnel is fully healthy and may carry exit-node traffic.
+    ///
+    /// `Degraded` (interface present but no fresh WireGuard handshake) is not
+    /// usable: the kill switch must treat it like down until a restart or a
+    /// fresh handshake brings it back to `Up`.
     pub fn is_usable(&self) -> bool {
-        matches!(self, TunnelPhase::Up | TunnelPhase::Degraded)
+        matches!(self, TunnelPhase::Up)
     }
 }
 
 /// User-facing egress toggle, persisted across restarts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EgressMode {
     /// Tunnel should be up and exit-node traffic leaves through it.
+    #[default]
     On,
     /// Tunnel is deliberately stopped; kill switch decides what clients get.
     Off,
@@ -64,12 +69,6 @@ impl EgressMode {
             EgressMode::On => EgressMode::Off,
             EgressMode::Off => EgressMode::On,
         }
-    }
-}
-
-impl Default for EgressMode {
-    fn default() -> Self {
-        EgressMode::On
     }
 }
 
@@ -177,7 +176,12 @@ impl PersistedState {
     pub fn set_locations(&mut self, mut ids: Vec<String>) {
         ids.sort();
         ids.dedup();
-        if self.location.as_deref().map(|c| !ids.iter().any(|x| x == c)).unwrap_or(true) {
+        if self
+            .location
+            .as_deref()
+            .map(|c| !ids.iter().any(|x| x == c))
+            .unwrap_or(true)
+        {
             self.location = ids.first().cloned();
         }
         self.locations = ids;
@@ -185,7 +189,9 @@ impl PersistedState {
 
     /// The location that should be active next, if any.
     pub fn active_location(&self) -> Option<&str> {
-        self.location.as_deref().filter(|id| self.locations.iter().any(|l| l == id))
+        self.location
+            .as_deref()
+            .filter(|id| self.locations.iter().any(|l| l == id))
     }
 }
 
@@ -208,8 +214,9 @@ impl StateStore {
     /// A corrupt file is an error (never silently overwrite user state).
     pub fn load(&self) -> Result<PersistedState, io::Error> {
         match fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("state.json: {e}"))),
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("state.json: {e}"))
+            }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PersistedState::default()),
             Err(e) => Err(e),
         }
@@ -256,7 +263,10 @@ mod tests {
     #[test]
     fn selecting_location_requires_it_to_be_known() {
         let mut s = PersistedState::default();
-        assert_eq!(s.select_location("tokyo"), Err(TransitionError::UnknownLocation("tokyo".into())));
+        assert_eq!(
+            s.select_location("tokyo"),
+            Err(TransitionError::UnknownLocation("tokyo".into()))
+        );
         s.set_locations(vec!["tokyo".into(), "osaka".into()]);
         assert_eq!(s.active_location(), Some("osaka"));
         s.select_location("tokyo").unwrap();
@@ -271,7 +281,11 @@ mod tests {
         assert_eq!(s.active_location(), Some("a"));
         s.select_location("z").unwrap();
         s.set_locations(vec!["a".into(), "b".into()]);
-        assert_eq!(s.active_location(), Some("a"), "missing selection falls back to first");
+        assert_eq!(
+            s.active_location(),
+            Some("a"),
+            "missing selection falls back to first"
+        );
         s.set_locations(vec![]);
         assert_eq!(s.location, None);
         assert_eq!(s.active_location(), None);
@@ -279,19 +293,23 @@ mod tests {
 
     #[test]
     fn active_location_ignores_stale_selection() {
-        let mut s = PersistedState::default();
-        s.location = Some("ghost".into());
-        s.locations = vec!["a".into()];
+        let s = PersistedState {
+            location: Some("ghost".into()),
+            locations: vec!["a".into()],
+            ..Default::default()
+        };
         assert_eq!(s.active_location(), None);
     }
 
     #[test]
     fn tunnel_phase_flags() {
         assert!(TunnelPhase::Up.is_usable());
-        assert!(TunnelPhase::Degraded.is_usable());
+        assert!(!TunnelPhase::Degraded.is_usable());
         assert!(!TunnelPhase::Down.is_usable());
         assert!(!TunnelPhase::Starting.is_usable());
+        assert!(!TunnelPhase::Restarting.is_usable());
         assert_eq!(TunnelPhase::Restarting.as_str(), "restarting");
+        assert_eq!(EgressMode::default(), EgressMode::On);
     }
 
     #[test]
@@ -308,7 +326,10 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded, s);
         // No stray temp file left behind.
-        let entries: Vec<_> = fs::read_dir(dir.path().join("nested")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let entries: Vec<_> = fs::read_dir(dir.path().join("nested"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         assert_eq!(entries.len(), 1);
     }
 
@@ -324,7 +345,8 @@ mod tests {
 
     #[test]
     fn state_json_uses_snake_case_and_optional_fields_default() {
-        let s: PersistedState = serde_json::from_str(r#"{"egress":"off","location":"tokyo"}"#).unwrap();
+        let s: PersistedState =
+            serde_json::from_str(r#"{"egress":"off","location":"tokyo"}"#).unwrap();
         assert_eq!(s.egress, EgressMode::Off);
         assert_eq!(s.location.as_deref(), Some("tokyo"));
         assert_eq!(s.version, 1);

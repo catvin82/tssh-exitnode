@@ -45,7 +45,11 @@ impl Tailscale {
             hostname: hostname.clone(),
             authkey,
             child: None,
-            status: TailscaleStatus { phase: "stopped".into(), hostname, ..Default::default() },
+            status: TailscaleStatus {
+                phase: "stopped".into(),
+                hostname,
+                ..Default::default()
+            },
             up_issued: false,
         }
     }
@@ -56,7 +60,9 @@ impl Tailscale {
 
     /// Discover the tailnet IPv4 address via `tailscale ip -4`.
     pub async fn discover_ip(&self) -> Option<Ipv4Addr> {
-        let out = cmd::run(&self.cli_bin, &["ip".into(), "-4".into()]).await.ok()?;
+        let out = cmd::run(&self.cli_bin, &["ip".into(), "-4".into()])
+            .await
+            .ok()?;
         if !out.success {
             return None;
         }
@@ -131,7 +137,13 @@ impl Tailscale {
                 // Never log the auth key: redact it from the command line copy.
                 let logged: Vec<String> = args
                     .iter()
-                    .map(|a| if a.starts_with("--auth-key=") { "--auth-key=<redacted>".to_string() } else { a.clone() })
+                    .map(|a| {
+                        if a.starts_with("--auth-key=") {
+                            "--auth-key=<redacted>".to_string()
+                        } else {
+                            a.clone()
+                        }
+                    })
                     .collect();
                 match cmd::run(&self.cli_bin, &args).await {
                     Ok(out) if out.success => {

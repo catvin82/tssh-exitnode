@@ -39,7 +39,12 @@ impl Firewall {
 
     /// Compute the ruleset for a mode.
     pub fn rules(&self, mode: ForwardMode) -> Ruleset {
-        iptables_rules(&self.egress_iface, &self.tailnet_iface, &self.upstream_iface, mode)
+        iptables_rules(
+            &self.egress_iface,
+            &self.tailnet_iface,
+            &self.upstream_iface,
+            mode,
+        )
     }
 
     /// Ensure IPv4 forwarding is enabled and the dedicated chains exist.

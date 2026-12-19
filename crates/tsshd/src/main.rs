@@ -64,7 +64,9 @@ fn print_help() {
 }
 
 fn load_config() -> anyhow::Result<Config> {
-    let dotenv_path = std::env::var("DOTENV_PATH").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(".env"));
+    let dotenv_path = std::env::var("DOTENV_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(".env"));
     let dotenv = std::fs::read_to_string(&dotenv_path).ok();
     if dotenv.is_some() {
         tracing::debug!(target: "tsshd", path = %dotenv_path.display(), "loaded .env file");
@@ -78,7 +80,10 @@ fn validate_config() -> anyhow::Result<()> {
     println!("  data_dir:       {}", cfg.data_dir.display());
     println!("  status_port:    {}", cfg.status_port);
     println!("  kill_switch:    {}", cfg.kill_switch);
-    println!("  failover:       {} (after {}s, probe every {}s)", cfg.failover, cfg.failover_after, cfg.health_interval);
+    println!(
+        "  failover:       {} (after {}s, probe every {}s)",
+        cfg.failover, cfg.failover_after, cfg.health_interval
+    );
     println!("  egress_iface:   {}", cfg.egress_iface);
     println!("  tailnet_iface:  {}", cfg.tailnet_iface);
     println!("  upstream_iface: {}", cfg.upstream_iface);
@@ -86,7 +91,9 @@ fn validate_config() -> anyhow::Result<()> {
 }
 
 async fn generate_key() -> anyhow::Result<()> {
-    let private = cmd::run("wg", &["genkey".into()]).await.context("run `wg genkey` (is wireguard-tools installed?)")?;
+    let private = cmd::run("wg", &["genkey".into()])
+        .await
+        .context("run `wg genkey` (is wireguard-tools installed?)")?;
     if !private.success {
         anyhow::bail!("wg genkey failed: {}", private.combined());
     }
@@ -108,7 +115,10 @@ async fn generate_key() -> anyhow::Result<()> {
         anyhow::bail!("wg pubkey failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     println!("SURFSHARK_PRIVATE_KEY={private}");
-    println!("WIREGUARD_PUBLIC_KEY={}", String::from_utf8_lossy(&out.stdout).trim());
+    println!(
+        "WIREGUARD_PUBLIC_KEY={}",
+        String::from_utf8_lossy(&out.stdout).trim()
+    );
     Ok(())
 }
 
@@ -125,8 +135,12 @@ async fn run() -> anyhow::Result<()> {
     }
     let daemon = daemon::Daemon::new(cfg.clone()).await?;
 
-    // Bind the status API before touching children so a bind failure is fatal
-    // and never leaves a half-managed egress tunnel behind.
+    // Install the firewall hooks immediately with fail-closed rules. While the
+    // egress tunnel is not yet loaded the daemon is "on but down", so with the
+    // kill switch armed clients are blocked from the very first tick rather
+    // than receiving a brief unprotected window.
+    daemon.reconcile_firewall().await;
+
     if let Some(ip) = daemon.wait_for_tailnet_ip(Duration::from_secs(60)).await {
         if let Err(reason) = Config::validate_status_bind(ip) {
             anyhow::bail!("{reason}");
@@ -139,7 +153,8 @@ async fn run() -> anyhow::Result<()> {
     {
         let mut core = daemon.core.lock().await;
         if core.state.egress == tsshd_core::EgressMode::On {
-            if let Err(error) = daemon::Daemon::bring_egress_up_locked(&mut core, &cfg, None).await {
+            if let Err(error) = daemon::Daemon::bring_egress_up_locked(&mut core, &cfg, None).await
+            {
                 tracing::warn!(target: "tsshd::main", %error, "initial egress up failed; watchdog/API can retry");
             }
         }
@@ -152,7 +167,10 @@ async fn run() -> anyhow::Result<()> {
         tokio::spawn(async move {
             let interval = Duration::from_secs(daemon.cfg.health_interval.max(1));
             loop {
-                if daemon.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+                if daemon
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     break;
                 }
                 daemon.health_tick().await;
@@ -170,7 +188,10 @@ async fn run() -> anyhow::Result<()> {
         let daemon = daemon.clone();
         tokio::spawn(async move {
             loop {
-                if daemon.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+                if daemon
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     return;
                 }
                 let Some(ip) = daemon.tailscale.lock().await.status().tailnet_ip else {
@@ -201,8 +222,18 @@ async fn run() -> anyhow::Result<()> {
 
     tracing::info!(target: "tsshd::main", event = "state_change", component = "daemon", to = "running", pid = std::process::id(), "tsshd started");
 
-    wait_for_signal().await;
-    tracing::info!(target: "tsshd::main", signal = "shutdown", "termination signal received");
+    let mut http_task = http_task;
+    tokio::select! {
+        _ = wait_for_signal() => {
+            tracing::info!(target: "tsshd::main", signal = "shutdown", "termination signal received");
+        }
+        result = &mut http_task => {
+            match result {
+                Ok(()) => tracing::error!(target: "tsshd::main", "status API task ended unexpectedly; shutting down"),
+                Err(error) => tracing::error!(target: "tsshd::main", %error, "status API task failed; shutting down"),
+            }
+        }
+    }
     daemon.shutdown().await;
     health.abort();
     ts_loop.abort();
@@ -214,11 +245,20 @@ async fn wait_for_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        let mut int = signal(SignalKind::interrupt()).expect("install SIGINT handler");
-        tokio::select! {
-            _ = term.recv() => {},
-            _ = int.recv() => {},
+        match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(mut term), Ok(mut int)) => {
+                tokio::select! {
+                    _ = term.recv() => {},
+                    _ = int.recv() => {},
+                }
+            }
+            _ => {
+                tracing::warn!(target: "tsshd::main", "could not install SIGTERM/SIGINT handlers; falling back to ctrl_c");
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(not(unix))]
@@ -242,7 +282,8 @@ fn install(args: Vec<String>) -> anyhow::Result<()> {
     let target = PathBuf::from(INSTALL_DIR).join("tsshd");
     std::fs::create_dir_all(INSTALL_DIR).ok();
     if binary != target {
-        std::fs::copy(&binary, &target).with_context(|| format!("copy binary to {}", target.display()))?;
+        std::fs::copy(&binary, &target)
+            .with_context(|| format!("copy binary to {}", target.display()))?;
     }
     std::fs::write(UNIT_PATH, unit).with_context(|| format!("write {UNIT_PATH}"))?;
     run_inherit("systemctl", &["daemon-reload"])?;
@@ -266,7 +307,10 @@ fn install(args: Vec<String>) -> anyhow::Result<()> {
         println!("Skipping service start (--no-start).");
     } else if std::path::Path::new(&env_path).exists() {
         let has_values = std::fs::read_to_string(&env_path)
-            .map(|s| s.lines().any(|l| l.starts_with("TS_AUTHKEY=") && l.len() > "TS_AUTHKEY=".len()))
+            .map(|s| {
+                s.lines()
+                    .any(|l| l.starts_with("TS_AUTHKEY=") && l.len() > "TS_AUTHKEY=".len())
+            })
             .unwrap_or(false);
         if has_values {
             run_best_effort("systemctl", &["enable", "--now", UNIT_NAME]);

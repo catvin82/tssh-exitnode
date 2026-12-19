@@ -21,9 +21,14 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ConfigError::BadBool { key, value } => write!(f, "invalid boolean for {key}: {value:?} (use true/false/1/0/yes/no)"),
+            ConfigError::BadBool { key, value } => write!(
+                f,
+                "invalid boolean for {key}: {value:?} (use true/false/1/0/yes/no)"
+            ),
             ConfigError::BadPort { value } => write!(f, "invalid STATUS_PORT: {value:?}"),
-            ConfigError::BadSeconds { key, value } => write!(f, "invalid number of seconds for {key}: {value:?}"),
+            ConfigError::BadSeconds { key, value } => {
+                write!(f, "invalid number of seconds for {key}: {value:?}")
+            }
             ConfigError::Empty { key } => write!(f, "{key} must not be empty"),
         }
     }
@@ -105,8 +110,13 @@ impl Config {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
-            let Some((key, value)) = line.split_once('=') else { continue };
+            let line = line
+                .strip_prefix("export ")
+                .map(str::trim_start)
+                .unwrap_or(line);
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
             let key = key.trim();
             if key.is_empty() {
                 continue;
@@ -120,7 +130,8 @@ impl Config {
             } else {
                 value
             };
-            map.entry(key.to_string()).or_insert_with(|| unquoted.to_string());
+            map.entry(key.to_string())
+                .or_insert_with(|| unquoted.to_string());
         }
         map
     }
@@ -134,16 +145,25 @@ impl Config {
         let bool_of = |key: &'static str, default: bool| -> Result<bool, ConfigError> {
             match get(key) {
                 None => Ok(default),
-                Some(v) => parse_bool(v).ok_or_else(|| ConfigError::BadBool { key, value: v.to_string() }),
+                Some(v) => parse_bool(v).ok_or_else(|| ConfigError::BadBool {
+                    key,
+                    value: v.to_string(),
+                }),
             }
         };
         let secs_of = |key: &'static str, default: u64| -> Result<u64, ConfigError> {
             match get(key) {
                 None => Ok(default),
                 Some(v) => {
-                    let n: u64 = v.parse().map_err(|_| ConfigError::BadSeconds { key, value: v.to_string() })?;
+                    let n: u64 = v.parse().map_err(|_| ConfigError::BadSeconds {
+                        key,
+                        value: v.to_string(),
+                    })?;
                     if n == 0 {
-                        Err(ConfigError::BadSeconds { key, value: v.to_string() })
+                        Err(ConfigError::BadSeconds {
+                            key,
+                            value: v.to_string(),
+                        })
                     } else {
                         Ok(n)
                     }
@@ -153,7 +173,13 @@ impl Config {
 
         let status_port = match get("STATUS_PORT") {
             None => def.status_port,
-            Some(v) => v.parse::<u16>().ok().filter(|p| *p >= 1024).ok_or_else(|| ConfigError::BadPort { value: v.to_string() })?,
+            Some(v) => v
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p >= 1024)
+                .ok_or_else(|| ConfigError::BadPort {
+                    value: v.to_string(),
+                })?,
         };
 
         let hostname = get("TS_HOSTNAME").unwrap_or(&def.ts_hostname).to_string();
@@ -170,11 +196,17 @@ impl Config {
             data_dir: get("DATA_DIR").map(PathBuf::from).unwrap_or(def.data_dir),
             status_port,
             egress_iface: get("EGRESS_IFACE").unwrap_or(&def.egress_iface).to_string(),
-            tailnet_iface: get("TAILNET_IFACE").unwrap_or(&def.tailnet_iface).to_string(),
-            upstream_iface: get("UPSTREAM_IFACE").unwrap_or(&def.upstream_iface).to_string(),
+            tailnet_iface: get("TAILNET_IFACE")
+                .unwrap_or(&def.tailnet_iface)
+                .to_string(),
+            upstream_iface: get("UPSTREAM_IFACE")
+                .unwrap_or(&def.upstream_iface)
+                .to_string(),
             failover_after: secs_of("FAILOVER_AFTER", def.failover_after)?,
             health_interval: secs_of("HEALTH_INTERVAL", def.health_interval)?,
-            tailscale_bin: get("TAILSCALE_BIN").unwrap_or(&def.tailscale_bin).to_string(),
+            tailscale_bin: get("TAILSCALE_BIN")
+                .unwrap_or(&def.tailscale_bin)
+                .to_string(),
             wg_quick_bin: get("WG_QUICK_BIN").unwrap_or(&def.wg_quick_bin).to_string(),
         })
     }
@@ -202,7 +234,9 @@ impl Config {
         if octets[0] == 100 && (64..=127).contains(&octets[1]) {
             Ok(())
         } else {
-            Err(format!("refusing to bind status endpoint to {ip}: not a tailnet 100.64.0.0/10 address"))
+            Err(format!(
+                "refusing to bind status endpoint to {ip}: not a tailnet 100.64.0.0/10 address"
+            ))
         }
     }
 
@@ -240,7 +274,10 @@ mod tests {
     use super::*;
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
@@ -271,7 +308,10 @@ mod tests {
         .unwrap();
         assert_eq!(c.ts_authkey.as_deref(), Some("tskey-auth-placeholder"));
         assert_eq!(c.ts_hostname, "my-exit");
-        assert_eq!(c.surfshark_private_key.as_deref(), Some("private-key-placeholder"));
+        assert_eq!(
+            c.surfshark_private_key.as_deref(),
+            Some("private-key-placeholder")
+        );
         assert!(!c.kill_switch);
         assert!(!c.failover);
         assert_eq!(c.data_dir, PathBuf::from("/srv/tsshd"));
@@ -284,11 +324,26 @@ mod tests {
 
     #[test]
     fn rejects_bad_inputs() {
-        assert!(matches!(Config::from_map(&map(&[("KILL_SWITCH", "maybe")])), Err(ConfigError::BadBool { .. })));
-        assert!(matches!(Config::from_map(&map(&[("STATUS_PORT", "80")])), Err(ConfigError::BadPort { .. })));
-        assert!(matches!(Config::from_map(&map(&[("STATUS_PORT", "abc")])), Err(ConfigError::BadPort { .. })));
-        assert!(matches!(Config::from_map(&map(&[("FAILOVER_AFTER", "0")])), Err(ConfigError::BadSeconds { .. })));
-        assert!(matches!(Config::from_map(&map(&[("HEALTH_INTERVAL", "-5")])), Err(ConfigError::BadSeconds { .. })));
+        assert!(matches!(
+            Config::from_map(&map(&[("KILL_SWITCH", "maybe")])),
+            Err(ConfigError::BadBool { .. })
+        ));
+        assert!(matches!(
+            Config::from_map(&map(&[("STATUS_PORT", "80")])),
+            Err(ConfigError::BadPort { .. })
+        ));
+        assert!(matches!(
+            Config::from_map(&map(&[("STATUS_PORT", "abc")])),
+            Err(ConfigError::BadPort { .. })
+        ));
+        assert!(matches!(
+            Config::from_map(&map(&[("FAILOVER_AFTER", "0")])),
+            Err(ConfigError::BadSeconds { .. })
+        ));
+        assert!(matches!(
+            Config::from_map(&map(&[("HEALTH_INTERVAL", "-5")])),
+            Err(ConfigError::BadSeconds { .. })
+        ));
     }
 
     #[test]

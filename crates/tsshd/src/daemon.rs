@@ -9,7 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tokio::sync::Mutex;
 use tsshd_core::firewall::ForwardMode;
-use tsshd_core::{Config, EgressMode, Location, PersistedState, StateStore, TunnelPhase, Watchdog, WatchdogAction, WatchdogConfig};
+use tsshd_core::{
+    Config, EgressMode, Location, PersistedState, StateStore, TunnelPhase, Watchdog,
+    WatchdogAction, WatchdogConfig,
+};
 
 use crate::egress::{Egress, WgQuickBackend};
 use crate::firewall::{forward_mode, Firewall};
@@ -38,11 +41,17 @@ pub struct Daemon {
 }
 
 pub fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl Daemon {
@@ -70,9 +79,14 @@ impl Daemon {
             failover = cfg.failover,
             "state loaded"
         );
-        let firewall = Firewall::new(cfg.tailnet_iface.clone(), cfg.egress_iface.clone(), cfg.upstream_iface.clone());
+        let firewall = Firewall::new(
+            cfg.tailnet_iface.clone(),
+            cfg.egress_iface.clone(),
+            cfg.upstream_iface.clone(),
+        );
         let ts_hostname = cfg.ts_hostname.clone();
-        let tailscale_daemon = std::env::var("TAILSCALED_BIN").unwrap_or_else(|_| "tailscaled".into());
+        let tailscale_daemon =
+            std::env::var("TAILSCALED_BIN").unwrap_or_else(|_| "tailscaled".into());
         let tailscale = Tailscale::new(
             tailscale_daemon,
             cfg.tailscale_bin.clone(),
@@ -86,8 +100,19 @@ impl Daemon {
             restart_cooldown_ms: 60_000,
             backup_count,
         });
-        let egress = Egress::new(cfg.egress_iface.clone(), Box::new(WgQuickBackend { wg_quick_bin: cfg.wg_quick_bin.clone() }));
-        let core = Core { state, watchdog, egress, locations, firewall_mode: ForwardMode::Off };
+        let egress = Egress::new(
+            cfg.egress_iface.clone(),
+            Box::new(WgQuickBackend {
+                wg_quick_bin: cfg.wg_quick_bin.clone(),
+            }),
+        );
+        let core = Core {
+            state,
+            watchdog,
+            egress,
+            locations,
+            firewall_mode: ForwardMode::Off,
+        };
         Ok(Arc::new(Daemon {
             cfg,
             store,
@@ -110,7 +135,11 @@ impl Daemon {
     pub async fn reconcile_firewall(self: &Arc<Self>) -> ForwardMode {
         let mut core = self.core.lock().await;
         let tunnel_up = core.egress.status().phase.is_usable();
-        let mode = forward_mode(core.state.egress == EgressMode::On, tunnel_up, self.cfg.kill_switch);
+        let mode = forward_mode(
+            core.state.egress == EgressMode::On,
+            tunnel_up,
+            self.cfg.kill_switch,
+        );
         let mut changed = false;
         if mode != core.firewall_mode {
             changed = true;
@@ -144,9 +173,16 @@ impl Daemon {
     }
 
     /// Bring the egress tunnel up using the current selection (no-op when off).
-    pub async fn bring_egress_up_locked(core: &mut Core, cfg: &Config, prefer_index: Option<usize>) -> anyhow::Result<()> {
+    pub async fn bring_egress_up_locked(
+        core: &mut Core,
+        cfg: &Config,
+        prefer_index: Option<usize>,
+    ) -> anyhow::Result<()> {
         if core.locations.is_empty() {
-            anyhow::bail!("no location configs available in {}", cfg.configs_dir().display());
+            anyhow::bail!(
+                "no location configs available in {}",
+                cfg.configs_dir().display()
+            );
         }
         let index = match prefer_index {
             Some(i) => i % core.locations.len(),
@@ -171,7 +207,7 @@ impl Daemon {
     /// One watchdog/health tick. Called every `HEALTH_INTERVAL` seconds.
     pub async fn health_tick(self: &Arc<Self>) {
         let tick_no = self.health_ticks.fetch_add(1, Ordering::Relaxed) + 1;
-        let healthy_now = {
+        let probed = {
             let core = self.core.lock().await;
             if core.egress.is_loaded() {
                 Some(core.egress.probe().await)
@@ -182,47 +218,67 @@ impl Daemon {
         {
             let mut core = self.core.lock().await;
             let egress_on = core.state.egress == EgressMode::On;
-            let phase = match healthy_now {
-                Some(healthy) => core.egress.record_probe(healthy),
+            let phase = match probed {
+                Some(probe) => core.egress.record_probe(probe.present, probe.healthy),
                 None => {
-                    core.egress.record_probe(false);
+                    core.egress.record_probe(false, false);
                     TunnelPhase::Stopped
                 }
             };
-            let unhealthy = healthy_now == Some(false);
+            let unhealthy = matches!(probed, Some(probe) if !probe.healthy);
+            // Keep the watchdog's rotation cursor aligned with the location
+            // that is actually active so the next failover picks the neighbour
+            // of what is running, not of a stale index.
+            let active_index = core
+                .state
+                .active_location()
+                .and_then(|id| core.locations.iter().position(|l| l.id == id))
+                .unwrap_or(0);
+            let location_count = core.locations.len();
+            core.watchdog
+                .set_current_index(active_index, location_count);
             let action = if unhealthy && egress_on && phase != TunnelPhase::Stopped {
                 core.watchdog.observe(false, now_ms())
             } else {
                 core.watchdog.observe(true, now_ms());
                 WatchdogAction::None
             };
-            if tick_no % 30 == 0 || unhealthy {
+            if tick_no.is_multiple_of(30) || unhealthy {
                 tracing::debug!(target: "tsshd::daemon", tick = tick_no, phase = phase.as_str(), unhealthy, action = ?action, "health tick");
             }
-            match action {
-                WatchdogAction::Restart { next_index, unhealthy_for_ms } => {
-                    if self.cfg.failover {
-                        tracing::warn!(target: "tsshd::daemon", event = "state_change", component = "watchdog", unhealthy_for_ms, next_index, "egress unhealthy past failover threshold; restarting tunnel");
-                        let location = core.locations.get(next_index % core.locations.len().max(1)).cloned();
-                        if let Some(loc) = location {
-                            let path = Daemon::path_for(&self.cfg, &loc.id);
-                            core.state.location = Some(loc.id.clone());
-                            match core.egress.up(&path, &loc.id).await {
-                                Ok(()) => {
-                                    core.egress.set_status(|s| s.restarts = s.restarts.saturating_add(1));
-                                    tracing::info!(target: "tsshd::daemon", event = "state_change", component = "egress", to = "up", location = %loc.id, restart = core.egress.status().restarts, "failover restart completed");
-                                }
-                                Err(error) => {
-                                    tracing::error!(target: "tsshd::daemon", %error, location = %loc.id, "failover restart failed");
-                                }
+            if let WatchdogAction::Restart {
+                next_index,
+                unhealthy_for_ms,
+            } = action
+            {
+                if self.cfg.failover {
+                    tracing::warn!(target: "tsshd::daemon", event = "state_change", component = "watchdog", unhealthy_for_ms, next_index, "egress unhealthy past failover threshold; restarting tunnel");
+                    let location = core
+                        .locations
+                        .get(next_index % core.locations.len().max(1))
+                        .cloned();
+                    if let Some(loc) = location {
+                        let path = Daemon::path_for(&self.cfg, &loc.id);
+                        // Persist the rotated location before attempting
+                        // the restart so a crash mid-failover resumes on
+                        // the backup rather than the dead primary.
+                        core.state.location = Some(loc.id.clone());
+                        self.persist_locked(&mut core);
+                        match core.egress.up(&path, &loc.id).await {
+                            Ok(()) => {
+                                core.egress
+                                    .set_status(|s| s.restarts = s.restarts.saturating_add(1));
+                                tracing::info!(target: "tsshd::daemon", event = "state_change", component = "egress", to = "up", location = %loc.id, restart = core.egress.status().restarts, "failover restart completed");
                             }
-                            self.persist_locked(&mut core);
+                            Err(error) => {
+                                tracing::error!(target: "tsshd::daemon", %error, location = %loc.id, "failover restart failed");
+                            }
                         }
-                    } else {
-                        tracing::warn!(target: "tsshd::daemon", unhealthy_for_ms, "egress unhealthy past threshold but FAILOVER=false; not restarting");
+                        self.persist_locked(&mut core);
                     }
+                } else {
+                    tracing::warn!(target: "tsshd::daemon", unhealthy_for_ms, "egress unhealthy past threshold but FAILOVER=false; not restarting");
                 }
-                _ => {}
             }
         }
         self.reconcile_firewall().await;
@@ -243,9 +299,13 @@ impl Daemon {
             } else {
                 "egress is toggled off and KILL_SWITCH is off"
             };
-            warnings.push(format!("BYPASS ACTIVE: {why}; exit-node clients use the upstream internet connection"));
+            warnings.push(format!(
+                "BYPASS ACTIVE: {why}; exit-node clients use the upstream internet connection"
+            ));
             if egress_on && !self.cfg.failover {
-                warnings.push("FAILOVER is disabled; the tunnel will not be restarted automatically".into());
+                warnings.push(
+                    "FAILOVER is disabled; the tunnel will not be restarted automatically".into(),
+                );
             }
         } else if mode == ForwardMode::Blocked {
             let why = if egress_on {
@@ -253,18 +313,28 @@ impl Daemon {
             } else {
                 "egress is toggled off"
             };
-            warnings.push(format!("KILL SWITCH ARMED: {why}; exit-node clients have no internet access"));
+            warnings.push(format!(
+                "KILL SWITCH ARMED: {why}; exit-node clients have no internet access"
+            ));
         }
         if ts.tailnet_ip.is_none() {
             warnings.push("tailscale is not authenticated yet".into());
         }
         if core.locations.is_empty() {
-            warnings.push(format!("no WireGuard location configs found in {}", self.cfg.configs_dir().display()));
+            warnings.push(format!(
+                "no WireGuard location configs found in {}",
+                self.cfg.configs_dir().display()
+            ));
         }
         let locations: Vec<LocationView> = core
             .locations
             .iter()
-            .map(|l| LocationView { id: l.id.clone(), name: l.name.clone(), country: l.country.clone(), active: core.state.location.as_deref() == Some(l.id.as_str()) })
+            .map(|l| LocationView {
+                id: l.id.clone(),
+                name: l.name.clone(),
+                country: l.country.clone(),
+                active: core.state.location.as_deref() == Some(l.id.as_str()),
+            })
             .collect();
         StatusSnapshot {
             ok: true,
@@ -292,7 +362,11 @@ impl Daemon {
                 enabled: self.cfg.failover,
                 threshold_seconds: self.cfg.failover_after,
                 health_interval_seconds: self.cfg.health_interval,
-                unhealthy_for_ms: core.watchdog.state().unhealthy_since_ms.map(|since| now_ms().saturating_sub(since)),
+                unhealthy_for_ms: core
+                    .watchdog
+                    .state()
+                    .unhealthy_since_ms
+                    .map(|since| now_ms().saturating_sub(since)),
                 restart_count: core.watchdog.state().restart_count,
                 last_restart_ms: core.watchdog.state().last_restart_ms,
             },
@@ -345,14 +419,17 @@ impl Daemon {
     async fn apply_egress_mode(self: &Arc<Self>, mode: EgressMode) {
         let mut core = self.core.lock().await;
         match mode {
-            EgressMode::On => match Daemon::bring_egress_up_locked(&mut core, &self.cfg, None).await {
-                Ok(()) => {
-                    core.egress.set_status(|s| s.restarts = s.restarts.saturating_add(0));
+            EgressMode::On => {
+                match Daemon::bring_egress_up_locked(&mut core, &self.cfg, None).await {
+                    Ok(()) => {
+                        core.watchdog.note_manual_restart(now_ms());
+                    }
+                    Err(error) => {
+                        core.egress
+                            .set_status(|s| s.last_error = Some(error.to_string()));
+                    }
                 }
-                Err(error) => {
-                    core.egress.set_status(|s| s.last_error = Some(error.to_string()));
-                }
-            },
+            }
             EgressMode::Off => {
                 if let Err(error) = core.egress.down().await {
                     tracing::warn!(target: "tsshd::daemon", %error, "egress down failed");
@@ -373,11 +450,13 @@ impl Daemon {
             let path = Daemon::path_for(&self.cfg, id);
             match core.egress.up(&path, id).await {
                 Ok(()) => {
-                    core.egress.set_status(|s| s.restarts = s.restarts.saturating_add(1));
+                    core.egress
+                        .set_status(|s| s.restarts = s.restarts.saturating_add(1));
                 }
                 Err(error) => {
                     tracing::error!(target: "tsshd::daemon", %error, location = id, "switching location failed");
-                    core.egress.set_status(|s| s.last_error = Some(error.to_string()));
+                    core.egress
+                        .set_status(|s| s.last_error = Some(error.to_string()));
                 }
             }
             core.watchdog.note_manual_restart(now_ms());
@@ -395,10 +474,13 @@ impl Daemon {
             if core.state.egress == EgressMode::On {
                 tracing::info!(target: "tsshd::daemon", event = "state_change", component = "egress", to = "restarting", "manual egress restart requested");
                 core.watchdog.note_manual_restart(now_ms());
-                if let Err(error) = Daemon::bring_egress_up_locked(&mut core, &self.cfg, None).await {
-                    core.egress.set_status(|s| s.last_error = Some(error.to_string()));
+                if let Err(error) = Daemon::bring_egress_up_locked(&mut core, &self.cfg, None).await
+                {
+                    core.egress
+                        .set_status(|s| s.last_error = Some(error.to_string()));
                 } else {
-                    core.egress.set_status(|s| s.restarts = s.restarts.saturating_add(1));
+                    core.egress
+                        .set_status(|s| s.restarts = s.restarts.saturating_add(1));
                 }
                 self.persist_locked(&mut core);
             }
@@ -417,7 +499,11 @@ impl Daemon {
             core.state.set_locations(ids);
             let backup_count = core.locations.len().max(1);
             let threshold = self.cfg.failover_after.saturating_mul(1000);
-            core.watchdog = Watchdog::new(WatchdogConfig { failover_after_ms: threshold, restart_cooldown_ms: 60_000, backup_count });
+            core.watchdog = Watchdog::new(WatchdogConfig {
+                failover_after_ms: threshold,
+                restart_cooldown_ms: 60_000,
+                backup_count,
+            });
             tracing::info!(target: "tsshd::daemon", event = "state_change", component = "locations", count = core.locations.len(), "locations refreshed");
             self.persist_locked(&mut core);
         }

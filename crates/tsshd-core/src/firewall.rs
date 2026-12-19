@@ -52,7 +52,9 @@ pub fn valid_iface_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 15
         && !name.starts_with('-')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// Generated rule arguments, one string per rule, already scoped to a chain.
@@ -100,7 +102,8 @@ pub fn iptables_rules(
             r.forward.push(accept);
             // Anything else a client tries to forward (for example straight out
             // of the upstream NIC if the tunnel drops mid-flight) is dropped.
-            r.forward.push(format!("-A {FWD_CHAIN} -i {tailnet_iface} -j DROP"));
+            r.forward
+                .push(format!("-A {FWD_CHAIN} -i {tailnet_iface} -j DROP"));
             r.nat.push(format!(
                 "-A {NAT_CHAIN} -s {TAILNET_CIDR} -o {egress_iface} -j MASQUERADE"
             ));
@@ -108,7 +111,8 @@ pub fn iptables_rules(
         ForwardMode::Blocked => {
             // Keep tailnet-internal traffic working, drop everything else.
             r.forward.push(accept);
-            r.forward.push(format!("-A {FWD_CHAIN} -i {tailnet_iface} -j DROP"));
+            r.forward
+                .push(format!("-A {FWD_CHAIN} -i {tailnet_iface} -j DROP"));
         }
         ForwardMode::Bypass => {
             r.forward.push(format!(
@@ -149,12 +153,42 @@ pub fn prepare_commands() -> Vec<Vec<String>> {
 pub fn hook_commands() -> Vec<(Vec<String>, Vec<String>)> {
     vec![
         (
-            vec!["-t".into(), "filter".into(), "-C".into(), "FORWARD".into(), "-j".into(), FWD_CHAIN.into()],
-            vec!["-t".into(), "filter".into(), "-I".into(), "FORWARD".into(), "1".into(), "-j".into(), FWD_CHAIN.into()],
+            vec![
+                "-t".into(),
+                "filter".into(),
+                "-C".into(),
+                "FORWARD".into(),
+                "-j".into(),
+                FWD_CHAIN.into(),
+            ],
+            vec![
+                "-t".into(),
+                "filter".into(),
+                "-I".into(),
+                "FORWARD".into(),
+                "1".into(),
+                "-j".into(),
+                FWD_CHAIN.into(),
+            ],
         ),
         (
-            vec!["-t".into(), "nat".into(), "-C".into(), "POSTROUTING".into(), "-j".into(), NAT_CHAIN.into()],
-            vec!["-t".into(), "nat".into(), "-I".into(), "POSTROUTING".into(), "1".into(), "-j".into(), NAT_CHAIN.into()],
+            vec![
+                "-t".into(),
+                "nat".into(),
+                "-C".into(),
+                "POSTROUTING".into(),
+                "-j".into(),
+                NAT_CHAIN.into(),
+            ],
+            vec![
+                "-t".into(),
+                "nat".into(),
+                "-I".into(),
+                "POSTROUTING".into(),
+                "1".into(),
+                "-j".into(),
+                NAT_CHAIN.into(),
+            ],
         ),
     ]
 }
@@ -162,8 +196,22 @@ pub fn hook_commands() -> Vec<(Vec<String>, Vec<String>)> {
 /// Commands that remove our hooks, flush and delete the chains.
 pub fn teardown_commands() -> Vec<Vec<String>> {
     vec![
-        vec!["-t".into(), "filter".into(), "-D".into(), "FORWARD".into(), "-j".into(), FWD_CHAIN.into()],
-        vec!["-t".into(), "nat".into(), "-D".into(), "POSTROUTING".into(), "-j".into(), NAT_CHAIN.into()],
+        vec![
+            "-t".into(),
+            "filter".into(),
+            "-D".into(),
+            "FORWARD".into(),
+            "-j".into(),
+            FWD_CHAIN.into(),
+        ],
+        vec![
+            "-t".into(),
+            "nat".into(),
+            "-D".into(),
+            "POSTROUTING".into(),
+            "-j".into(),
+            NAT_CHAIN.into(),
+        ],
         vec!["-t".into(), "filter".into(), "-F".into(), FWD_CHAIN.into()],
         vec!["-t".into(), "nat".into(), "-F".into(), NAT_CHAIN.into()],
         vec!["-t".into(), "filter".into(), "-X".into(), FWD_CHAIN.into()],
@@ -196,7 +244,10 @@ mod tests {
                 "-A TSSHD-FWD -i tailscale0 -j DROP",
             ]
         );
-        assert_eq!(r.nat, vec!["-A TSSHD-NAT -s 100.64.0.0/10 -o wg0 -j MASQUERADE"]);
+        assert_eq!(
+            r.nat,
+            vec!["-A TSSHD-NAT -s 100.64.0.0/10 -o wg0 -j MASQUERADE"]
+        );
     }
 
     #[test]
@@ -225,7 +276,10 @@ mod tests {
                 "-A TSSHD-FWD -i tailscale0 -o tailscale0 -j ACCEPT",
             ]
         );
-        assert_eq!(r.nat, vec!["-A TSSHD-NAT -s 100.64.0.0/10 -o eth0 -j MASQUERADE"]);
+        assert_eq!(
+            r.nat,
+            vec!["-A TSSHD-NAT -s 100.64.0.0/10 -o eth0 -j MASQUERADE"]
+        );
     }
 
     #[test]
@@ -261,12 +315,33 @@ mod tests {
     fn hook_and_teardown_commands_are_consistent() {
         let hooks = hook_commands();
         assert_eq!(hooks.len(), 2);
-        assert_eq!(hooks[0].0, vec!["-t", "filter", "-C", "FORWARD", "-j", "TSSHD-FWD"]);
-        assert_eq!(hooks[0].1, vec!["-t", "filter", "-I", "FORWARD", "1", "-j", "TSSHD-FWD"]);
-        assert_eq!(hooks[1].1, vec!["-t", "nat", "-I", "POSTROUTING", "1", "-j", "TSSHD-NAT"]);
+        assert_eq!(
+            hooks[0].0,
+            vec!["-t", "filter", "-C", "FORWARD", "-j", "TSSHD-FWD"]
+        );
+        assert_eq!(
+            hooks[0].1,
+            vec!["-t", "filter", "-I", "FORWARD", "1", "-j", "TSSHD-FWD"]
+        );
+        assert_eq!(
+            hooks[1].1,
+            vec!["-t", "nat", "-I", "POSTROUTING", "1", "-j", "TSSHD-NAT"]
+        );
         let td = teardown_commands();
-        assert!(td.contains(&vec!["-t".into(), "filter".into(), "-D".into(), "FORWARD".into(), "-j".into(), "TSSHD-FWD".into()]));
-        assert!(td.contains(&vec!["-t".into(), "nat".into(), "-X".into(), "TSSHD-NAT".into()]));
+        assert!(td.contains(&vec![
+            "-t".into(),
+            "filter".into(),
+            "-D".into(),
+            "FORWARD".into(),
+            "-j".into(),
+            "TSSHD-FWD".into()
+        ]));
+        assert!(td.contains(&vec![
+            "-t".into(),
+            "nat".into(),
+            "-X".into(),
+            "TSSHD-NAT".into()
+        ]));
         assert_eq!(forwarding_sysctl(), ("net.ipv4.ip_forward", "1"));
     }
 
