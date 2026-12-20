@@ -15,6 +15,7 @@ pub enum ConfigError {
     BadBool { key: &'static str, value: String },
     BadPort { value: String },
     BadSeconds { key: &'static str, value: String },
+    BadTunnelBackend { value: String },
     Empty { key: &'static str },
 }
 
@@ -29,6 +30,10 @@ impl fmt::Display for ConfigError {
             ConfigError::BadSeconds { key, value } => {
                 write!(f, "invalid number of seconds for {key}: {value:?}")
             }
+            ConfigError::BadTunnelBackend { value } => write!(
+                f,
+                "invalid TUNNEL_BACKEND: {value:?} (use wg-quick or dausos)"
+            ),
             ConfigError::Empty { key } => write!(f, "{key} must not be empty"),
         }
     }
@@ -67,6 +72,17 @@ pub struct Config {
     pub tailscale_bin: String,
     /// Path to wg-quick (default `wg-quick`).
     pub wg_quick_bin: String,
+    /// Egress tunnel backend: `wg-quick` (default) or `dausos`.
+    pub tunnel_backend: String,
+    /// Path to the `dausos-cli` binary (default `/usr/local/bin/dausos-cli`).
+    pub dausos_bin: String,
+    /// Path to the dausos options file (default `/etc/dausos/options.json`).
+    pub dausos_options: PathBuf,
+    /// Path to the dausos auth file (default `/etc/dausos/auth.json`).
+    pub dausos_auth: PathBuf,
+    /// Path to the dausos post-quantum root certificate (default
+    /// `/etc/dausos/pqs-root.pem`).
+    pub dausos_pqs_root: PathBuf,
 }
 
 impl Default for Config {
@@ -86,6 +102,11 @@ impl Default for Config {
             health_interval: 10,
             tailscale_bin: "tailscale".to_string(),
             wg_quick_bin: "wg-quick".to_string(),
+            tunnel_backend: "wg-quick".to_string(),
+            dausos_bin: "/usr/local/bin/dausos-cli".to_string(),
+            dausos_options: PathBuf::from("/etc/dausos/options.json"),
+            dausos_auth: PathBuf::from("/etc/dausos/auth.json"),
+            dausos_pqs_root: PathBuf::from("/etc/dausos/pqs-root.pem"),
         }
     }
 }
@@ -187,6 +208,18 @@ impl Config {
             return Err(ConfigError::Empty { key: "TS_HOSTNAME" });
         }
 
+        let tunnel_backend = match get("TUNNEL_BACKEND") {
+            None => def.tunnel_backend.clone(),
+            Some(v) => match v {
+                "wg-quick" | "dausos" => v.to_string(),
+                _ => {
+                    return Err(ConfigError::BadTunnelBackend {
+                        value: v.to_string(),
+                    })
+                }
+            },
+        };
+
         Ok(Config {
             ts_authkey: get("TS_AUTHKEY").map(str::to_string),
             ts_hostname: hostname,
@@ -208,6 +241,17 @@ impl Config {
                 .unwrap_or(&def.tailscale_bin)
                 .to_string(),
             wg_quick_bin: get("WG_QUICK_BIN").unwrap_or(&def.wg_quick_bin).to_string(),
+            tunnel_backend,
+            dausos_bin: get("DAUSOS_BIN").unwrap_or(&def.dausos_bin).to_string(),
+            dausos_options: get("DAUSOS_OPTIONS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| def.dausos_options.clone()),
+            dausos_auth: get("DAUSOS_AUTH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| def.dausos_auth.clone()),
+            dausos_pqs_root: get("DAUSOS_PQS_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| def.dausos_pqs_root.clone()),
         })
     }
 
@@ -267,6 +311,11 @@ pub const CONFIG_KEYS: &[&str] = &[
     "HEALTH_INTERVAL",
     "TAILSCALE_BIN",
     "WG_QUICK_BIN",
+    "TUNNEL_BACKEND",
+    "DAUSOS_BIN",
+    "DAUSOS_OPTIONS",
+    "DAUSOS_AUTH",
+    "DAUSOS_PQS_ROOT",
 ];
 
 #[cfg(test)]
@@ -343,6 +392,45 @@ mod tests {
         assert!(matches!(
             Config::from_map(&map(&[("HEALTH_INTERVAL", "-5")])),
             Err(ConfigError::BadSeconds { .. })
+        ));
+    }
+
+    #[test]
+    fn tunnel_backend_defaults_to_wg_quick_with_dausos_paths() {
+        let c = Config::from_map(&map(&[])).unwrap();
+        assert_eq!(c.tunnel_backend, "wg-quick");
+        assert_eq!(c.dausos_bin, "/usr/local/bin/dausos-cli");
+        assert_eq!(c.dausos_options, PathBuf::from("/etc/dausos/options.json"));
+        assert_eq!(c.dausos_auth, PathBuf::from("/etc/dausos/auth.json"));
+        assert_eq!(c.dausos_pqs_root, PathBuf::from("/etc/dausos/pqs-root.pem"));
+    }
+
+    #[test]
+    fn parses_dausos_backend_overrides() {
+        let c = Config::from_map(&map(&[
+            ("TUNNEL_BACKEND", "dausos"),
+            ("DAUSOS_BIN", "/opt/dausos/bin/dausos-cli"),
+            ("DAUSOS_OPTIONS", "/srv/dausos/options.json"),
+            ("DAUSOS_AUTH", "/srv/dausos/auth.json"),
+            ("DAUSOS_PQS_ROOT", "/srv/dausos/pqs-root.pem"),
+        ]))
+        .unwrap();
+        assert_eq!(c.tunnel_backend, "dausos");
+        assert_eq!(c.dausos_bin, "/opt/dausos/bin/dausos-cli");
+        assert_eq!(c.dausos_options, PathBuf::from("/srv/dausos/options.json"));
+        assert_eq!(c.dausos_auth, PathBuf::from("/srv/dausos/auth.json"));
+        assert_eq!(c.dausos_pqs_root, PathBuf::from("/srv/dausos/pqs-root.pem"));
+    }
+
+    #[test]
+    fn rejects_unknown_tunnel_backend() {
+        assert!(matches!(
+            Config::from_map(&map(&[("TUNNEL_BACKEND", "wireguard")])),
+            Err(ConfigError::BadTunnelBackend { .. })
+        ));
+        assert!(matches!(
+            Config::from_map(&map(&[("TUNNEL_BACKEND", "Dausos")])),
+            Err(ConfigError::BadTunnelBackend { .. })
         ));
     }
 

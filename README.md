@@ -102,9 +102,69 @@ the environment override `.env` values. Unknown keys are ignored.
 | `UPSTREAM_IFACE` | no | `eth0` | Internet-facing NIC used when bypassing the tunnel. |
 | `TAILSCALE_BIN` | no | `tailscale` | CLI used for `tailscale ip -4` / `tailscale up`. |
 | `WG_QUICK_BIN` | no | `wg-quick` | WireGuard quick binary. |
+| `TUNNEL_BACKEND` | no | `wg-quick` | Egress tunnel backend: `wg-quick` or `dausos`. Any other value fails config parsing. |
+| `DAUSOS_BIN` | no | `/usr/local/bin/dausos-cli` | `dausos-cli` binary (only used when `TUNNEL_BACKEND=dausos`). |
+| `DAUSOS_OPTIONS` | no | `/etc/dausos/options.json` | Dausos options file, mode 600 (see [Dausos backend](#dausos-backend)). |
+| `DAUSOS_AUTH` | no | `/etc/dausos/auth.json` | Dausos auth file, mode 600. |
+| `DAUSOS_PQS_ROOT` | no | `/etc/dausos/pqs-root.pem` | Dausos post-quantum root certificate. |
 | `RUST_LOG` | no | `info` | Standard tracing filter. Logs are JSON lines on stdout. |
 
 Placeholder values only — never commit real keys.
+
+## Dausos backend
+
+By default the egress tunnel is managed with `wg-quick up/down <file>` (one-shot
+commands per transition). Setting `TUNNEL_BACKEND=dausos` switches to a
+long-running `dausos-cli` child process supervised by `tsshd`:
+
+```bash
+TUNNEL_BACKEND=dausos
+DAUSOS_BIN=/usr/local/bin/dausos-cli        # default
+DAUSOS_OPTIONS=/etc/dausos/options.json     # default
+DAUSOS_AUTH=/etc/dausos/auth.json           # default
+DAUSOS_PQS_ROOT=/etc/dausos/pqs-root.pem    # default
+```
+
+Expected files:
+
+| Path | Mode | Purpose |
+|---|---|---|
+| `/etc/dausos/options.json` | `600` | Dausos client options. |
+| `/etc/dausos/auth.json` | `600` | Dausos credentials. |
+| `/etc/dausos/pqs-root.pem` | `600` | Post-quantum root certificate. |
+
+`tsshd validate-config` prints the selected backend and, for `dausos`, warns
+when `DAUSOS_OPTIONS` / `DAUSOS_AUTH` are missing or not mode `600`.
+
+**`options.json` requirements.**
+
+* `"firewall": false` — `tsshd` owns the iptables kill-switch/NAT chains
+  (`TSSHD-FWD` / `TSSHD-NAT`); a second firewall would fight them.
+* `"tun_name"` equal to `EGRESS_IFACE` (default `wg0`) — the daemon probes
+  and the firewall matches exactly `EGRESS_IFACE`, so the TUN device dausos
+  creates must carry that name.
+
+**Building `dausos-cli`.** It is not vendored here. Build it on the target host
+(an ARM board such as the Orange Pi 5) with Go, then install the binary at
+`DAUSOS_BIN`:
+
+```bash
+go build -o /usr/local/bin/dausos-cli ./cmd/dausos-cli   # in the dausos source tree
+sudo install -m 755 dausos-cli /usr/local/bin/dausos-cli
+sudo install -d -m 700 /etc/dausos
+# place options.json / auth.json / pqs-root.pem, then:
+sudo chmod 600 /etc/dausos/options.json /etc/dausos/auth.json /etc/dausos/pqs-root.pem
+```
+
+**Lifecycle.** `up` spawns
+`<DAUSOS_BIN> -options <DAUSOS_OPTIONS> -auth <DAUSOS_AUTH>` with stdin piped
+(reserved for future reconnect/stats commands), stdout/stderr going to the
+journal, and `kill_on_drop(true)`, then waits for `<EGRESS_IFACE>` to appear.
+`probe` reports healthy only while that child is still alive (`try_wait`) **and**
+the interface exists; there is no `wg show` peer check for this backend. `down`
+kills and reaps the child, then removes the staged config. The daemon still
+stages the selected location config as `<DATA_DIR>/run/<EGRESS_IFACE>.conf`
+(mode 600) before spawning.
 
 ## Build and test
 

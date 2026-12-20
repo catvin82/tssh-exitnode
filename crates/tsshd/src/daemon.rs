@@ -14,7 +14,7 @@ use tsshd_core::{
     WatchdogAction, WatchdogConfig,
 };
 
-use crate::egress::{Egress, WgQuickBackend};
+use crate::egress::{DausosBackend, Egress, TunnelBackend, WgQuickBackend};
 use crate::firewall::{forward_mode, Firewall};
 use crate::tailscale::Tailscale;
 
@@ -100,13 +100,18 @@ impl Daemon {
             restart_cooldown_ms: 60_000,
             backup_count,
         });
-        let egress = Egress::new(
-            cfg.egress_iface.clone(),
-            cfg.data_dir.join("run"),
-            Box::new(WgQuickBackend {
+        let backend: Box<dyn TunnelBackend> = match cfg.tunnel_backend.as_str() {
+            "dausos" => Box::new(DausosBackend {
+                bin: cfg.dausos_bin.clone(),
+                options: cfg.dausos_options.clone(),
+                auth: cfg.dausos_auth.clone(),
+            }),
+            _ => Box::new(WgQuickBackend {
                 wg_quick_bin: cfg.wg_quick_bin.clone(),
             }),
-        );
+        };
+        tracing::info!(target: "tsshd::daemon", backend = backend.name(), "egress tunnel backend selected");
+        let egress = Egress::new(cfg.egress_iface.clone(), cfg.data_dir.join("run"), backend);
         let core = Core {
             state,
             watchdog,
@@ -209,7 +214,7 @@ impl Daemon {
     pub async fn health_tick(self: &Arc<Self>) {
         let tick_no = self.health_ticks.fetch_add(1, Ordering::Relaxed) + 1;
         let probed = {
-            let core = self.core.lock().await;
+            let mut core = self.core.lock().await;
             if core.egress.is_loaded() {
                 Some(core.egress.probe().await)
             } else {

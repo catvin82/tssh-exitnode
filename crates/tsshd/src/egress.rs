@@ -1,23 +1,49 @@
-//! Egress tunnel supervisor: `wg-quick up/down` with health probing.
+//! Egress tunnel supervisor: `wg-quick up/down` or a supervised `dausos-cli`
+//! child, with health probing.
 //!
 //! `wg-quick` takes the kernel interface name from the config *file name*
 //! (and `wg setconf` rejects a `Name =` key), so a location is never handed to
 //! `wg-quick` directly: [`Egress::up`] stages it as `<EGRESS_IFACE>.conf` and
 //! the resulting device is always exactly `EGRESS_IFACE`.
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Context;
+use tokio::process::{Child, Command};
 use tsshd_core::{Location, TunnelPhase};
 
 use crate::cmd;
 
-/// How the tunnel is brought up/down. WireGuard via `wg-quick` in v1.
+/// How the tunnel is brought up/down. WireGuard via `wg-quick`, or a
+/// supervised `dausos-cli` child process.
 pub trait TunnelBackend: Send + Sync {
     fn up_cmd(&self, iface: &str, config: &Path) -> (String, Vec<String>);
     fn down_cmd(&self, iface: &str, config: &Path) -> (String, Vec<String>);
     fn name(&self) -> &'static str;
+
+    /// Whether this backend is a long-running process that `Egress` owns
+    /// (spawned on `up`, polled for liveness, killed on `down`) instead of a
+    /// one-shot `up`/`down` command pair.
+    fn supports_supervision(&self) -> bool {
+        false
+    }
+
+    /// Spawn the supervised tunnel process. Only called when
+    /// [`TunnelBackend::supports_supervision`] returns true; backends that are
+    /// driven by one-shot commands get the default, which reports that
+    /// supervision is unsupported.
+    fn spawn_child(&self, _iface: &str, _config: &Path) -> io::Result<Child> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{} backend does not support a supervised child",
+                self.name()
+            ),
+        ))
+    }
 }
 
 /// `wg-quick up <file>` / `wg-quick down <file>`.
@@ -40,6 +66,52 @@ impl TunnelBackend for WgQuickBackend {
     }
     fn name(&self) -> &'static str {
         "wg-quick"
+    }
+}
+
+/// `dausos-cli -options <options.json> -auth <auth.json>` kept running as a
+/// supervised child; the process owns the TUN (configured as `tun_name` in
+/// `options.json`, which must equal `EGRESS_IFACE`).
+pub struct DausosBackend {
+    pub bin: String,
+    pub options: PathBuf,
+    pub auth: PathBuf,
+}
+
+impl TunnelBackend for DausosBackend {
+    fn up_cmd(&self, _iface: &str, _config: &Path) -> (String, Vec<String>) {
+        (
+            self.bin.clone(),
+            vec![
+                "-options".into(),
+                self.options.display().to_string(),
+                "-auth".into(),
+                self.auth.display().to_string(),
+            ],
+        )
+    }
+    /// Teardown is the child kill performed by [`Egress::down`]; there is no
+    /// `down` command to run.
+    fn down_cmd(&self, _iface: &str, _config: &Path) -> (String, Vec<String>) {
+        (String::new(), Vec::new())
+    }
+    fn name(&self) -> &'static str {
+        "dausos"
+    }
+    fn supports_supervision(&self) -> bool {
+        true
+    }
+    fn spawn_child(&self, iface: &str, config: &Path) -> io::Result<Child> {
+        let (bin, args) = self.up_cmd(iface, config);
+        Command::new(&bin)
+            .args(&args)
+            .kill_on_drop(true)
+            // Piped so future reconnect/stats commands can be written to the
+            // child; its own logging goes to the journal via inherit.
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
     }
 }
 
@@ -86,6 +158,8 @@ pub struct Egress {
     status: EgressStatus,
     loaded_config: Option<PathBuf>,
     loaded_location: Option<String>,
+    /// Supervised backend process (`supports_supervision()` only).
+    child: Option<Child>,
 }
 
 impl Egress {
@@ -101,6 +175,7 @@ impl Egress {
             status: EgressStatus::default(),
             loaded_config: None,
             loaded_location: None,
+            child: None,
         }
     }
 
@@ -124,8 +199,17 @@ impl Egress {
     /// configured peer? Interface presence alone is not health: a wg device
     /// can exist with a dead handshake (that is `Degraded`, which the kill
     /// switch treats as down).
-    pub async fn probe(&self) -> Probe {
+    pub async fn probe(&mut self) -> Probe {
         let present = self.interface_present().await;
+        if self.backend.supports_supervision() {
+            // A supervised backend *is* the tunnel: it must still be running
+            // and the interface it created must exist.
+            let alive = self.child_alive();
+            return Probe {
+                present,
+                healthy: present && alive,
+            };
+        }
         if !present {
             return Probe {
                 present: false,
@@ -207,6 +291,9 @@ impl Egress {
         };
         let (bin, args) = self.backend.up_cmd(&self.iface, &staged);
         tracing::info!(target: "tsshd::egress", event = "state_change", component = "egress", backend = self.backend.name(), from = previous.as_str(), to = "starting", location = location_id, bin = %bin, ?args, "bringing egress tunnel up");
+        if self.backend.supports_supervision() {
+            return self.up_supervised(staged, location_id, previous).await;
+        }
         match cmd::run(&bin, &args).await {
             Ok(out) if out.success => {
                 self.loaded_config = Some(staged);
@@ -260,12 +347,106 @@ impl Egress {
         }
     }
 
+    /// Start a supervised backend: the tunnel is a long-running child that
+    /// `Egress` owns, so there is no command to wait on.
+    async fn up_supervised(
+        &mut self,
+        staged: PathBuf,
+        location_id: &str,
+        previous: TunnelPhase,
+    ) -> anyhow::Result<()> {
+        let child = match self.backend.spawn_child(&self.iface, &staged) {
+            Ok(child) => child,
+            Err(error) => {
+                self.status.phase = TunnelPhase::Down;
+                self.status.last_error = Some(error.to_string());
+                self.loaded_config = None;
+                self.loaded_location = None;
+                let _ = tokio::fs::remove_file(&staged).await;
+                tracing::error!(target: "tsshd::egress", event = "state_change", component = "egress", from = "starting", to = "down", location = location_id, %error, "could not spawn supervised tunnel child");
+                return Err(anyhow::anyhow!(
+                    "{0} could not spawn: {1}",
+                    self.backend.name(),
+                    error
+                ));
+            }
+        };
+        let pid = child.id();
+        self.child = Some(child);
+        self.loaded_config = Some(staged);
+        self.loaded_location = Some(location_id.to_string());
+        self.status.interface_present = true;
+        self.status.consecutive_failures = 0;
+        self.status.phase = TunnelPhase::Up;
+        self.status.last_error = None;
+        tracing::info!(target: "tsshd::egress", event = "state_change", component = "egress", backend = self.backend.name(), pid, from = previous.as_str(), to = "up", location = location_id, "supervised egress tunnel child started");
+        if !self.wait_interface(Duration::from_secs(5)).await {
+            tracing::debug!(target: "tsshd::egress", iface = %self.iface, "tunnel interface did not appear within 5s of up");
+        }
+        Ok(())
+    }
+
+    /// Is the supervised child still running? Polls (and reaps) the child and
+    /// drops the handle once it has exited.
+    fn child_alive(&mut self) -> bool {
+        let exited = match self.child.as_mut() {
+            None => return false,
+            Some(child) => match child.try_wait() {
+                Ok(None) => false,
+                Ok(Some(status)) => {
+                    tracing::warn!(target: "tsshd::egress", code = status.code(), "supervised egress tunnel child exited");
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(target: "tsshd::egress", %error, "could not poll supervised egress tunnel child");
+                    true
+                }
+            },
+        };
+        if exited {
+            self.child = None;
+        }
+        !exited
+    }
+
+    /// Kill the supervised child, if any, and reap it.
+    async fn kill_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id();
+            match child.kill().await {
+                Ok(()) => {
+                    tracing::info!(target: "tsshd::egress", pid, "killed supervised egress tunnel child")
+                }
+                Err(error) => {
+                    tracing::warn!(target: "tsshd::egress", %error, pid, "could not kill supervised egress tunnel child")
+                }
+            }
+            let _ = child.wait().await;
+        }
+    }
+
     /// Tear the tunnel down if it was loaded.
     pub async fn down(&mut self) -> anyhow::Result<()> {
+        let supervised = self.backend.supports_supervision();
+        if supervised {
+            // A supervised tunnel is torn down by killing its child.
+            self.kill_child().await;
+        }
         let Some(config) = self.loaded_config.take() else {
             return Ok(());
         };
         let previous = self.loaded_location.take();
+        if supervised {
+            // `down_cmd` is empty for a supervised backend: teardown already
+            // happened above. Keep the same state/file cleanup as wg-quick.
+            tracing::info!(target: "tsshd::egress", event = "state_change", component = "egress", backend = self.backend.name(), from = "up", to = "down", location = previous.as_deref().unwrap_or(""), "bringing supervised egress tunnel down");
+            self.status.phase = TunnelPhase::Stopped;
+            self.status.interface_present = false;
+            self.status.consecutive_failures = 0;
+            let _ = tokio::fs::remove_file(&config).await;
+            tracing::info!(target: "tsshd::egress", event = "state_change", component = "egress", from = "up", to = "stopped", "egress tunnel stopped");
+            return Ok(());
+        }
         let (bin, args) = self.backend.down_cmd(&self.iface, &config);
         tracing::info!(target: "tsshd::egress", event = "state_change", component = "egress", backend = self.backend.name(), from = "up", to = "down", location = previous.as_deref().unwrap_or(""), "bringing egress tunnel down");
         match cmd::run(&bin, &args).await {
@@ -408,5 +589,80 @@ impl Egress {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wg_quick_backend_is_not_supervised() {
+        let backend = WgQuickBackend {
+            wg_quick_bin: "wg-quick".into(),
+        };
+        assert_eq!(backend.name(), "wg-quick");
+        assert!(!backend.supports_supervision());
+        assert_eq!(
+            backend.up_cmd("wg0", Path::new("/tmp/wg0.conf")),
+            (
+                "wg-quick".to_string(),
+                vec!["up".to_string(), "/tmp/wg0.conf".to_string()]
+            )
+        );
+        assert_eq!(
+            backend.down_cmd("wg0", Path::new("/tmp/wg0.conf")),
+            (
+                "wg-quick".to_string(),
+                vec!["down".to_string(), "/tmp/wg0.conf".to_string()]
+            )
+        );
+        match backend.spawn_child("wg0", Path::new("/tmp/wg0.conf")) {
+            Ok(_) => panic!("wg-quick must not spawn a supervised child"),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::Unsupported),
+        }
+    }
+
+    #[test]
+    fn dausos_backend_is_supervised_and_builds_its_arguments() {
+        let backend = DausosBackend {
+            bin: "/usr/local/bin/dausos-cli".into(),
+            options: PathBuf::from("/etc/dausos/options.json"),
+            auth: PathBuf::from("/etc/dausos/auth.json"),
+        };
+        assert_eq!(backend.name(), "dausos");
+        assert!(backend.supports_supervision());
+        assert_eq!(
+            backend.up_cmd("dausos", Path::new("/tmp/dausos.conf")),
+            (
+                "/usr/local/bin/dausos-cli".to_string(),
+                vec![
+                    "-options".to_string(),
+                    "/etc/dausos/options.json".to_string(),
+                    "-auth".to_string(),
+                    "/etc/dausos/auth.json".to_string(),
+                ]
+            )
+        );
+        // Teardown is the child kill, not a command.
+        assert_eq!(
+            backend.down_cmd("dausos", Path::new("/tmp/dausos.conf")),
+            (String::new(), Vec::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn dausos_spawn_child_runs_the_binary_with_piped_stdin() {
+        let backend = DausosBackend {
+            bin: "/bin/true".into(),
+            options: PathBuf::from("/etc/dausos/options.json"),
+            auth: PathBuf::from("/etc/dausos/auth.json"),
+        };
+        let mut child = backend
+            .spawn_child("dausos", Path::new("/tmp/dausos.conf"))
+            .expect("spawn /bin/true");
+        assert!(child.stdin.is_some(), "stdin must be piped");
+        let status = child.wait().await.expect("wait for /bin/true");
+        assert!(status.success());
     }
 }

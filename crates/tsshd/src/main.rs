@@ -87,7 +87,27 @@ async fn validate_config() -> anyhow::Result<()> {
     println!("  egress_iface:   {}", cfg.egress_iface);
     println!("  tailnet_iface:  {}", cfg.tailnet_iface);
     println!("  upstream_iface: {}", cfg.upstream_iface);
+    println!("  tunnel_backend: {}", cfg.tunnel_backend);
     let mut problems = 0usize;
+    if cfg.tunnel_backend == "dausos" {
+        println!("  dausos_bin:     {}", cfg.dausos_bin);
+        println!("  dausos_options: {}", cfg.dausos_options.display());
+        println!("  dausos_auth:    {}", cfg.dausos_auth.display());
+        println!("  dausos_pqs_root: {}", cfg.dausos_pqs_root.display());
+        for path in [&cfg.dausos_options, &cfg.dausos_auth] {
+            if let Some(warning) = secret_file_warning(path) {
+                problems += 1;
+                println!("  WARNING: {warning}");
+            }
+        }
+        if !cfg.dausos_pqs_root.exists() {
+            problems += 1;
+            println!(
+                "  WARNING: DAUSOS_PQS_ROOT '{}' does not exist; dausos-cli may refuse to start",
+                cfg.dausos_pqs_root.display()
+            );
+        }
+    }
     if !tsshd_core::firewall::valid_iface_name(&cfg.egress_iface) {
         problems += 1;
         println!(
@@ -158,6 +178,31 @@ async fn validate_config() -> anyhow::Result<()> {
         println!("{problems} problem(s) found; fix the warnings above");
     }
     Ok(())
+}
+
+/// Return a warning when a secret file (dausos options/auth) is missing or is
+/// readable by anyone but its owner. `None` when the file is present and 0600.
+fn secret_file_warning(path: &std::path::Path) -> Option<String> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode != 0o600 {
+                    return Some(format!(
+                        "{} has mode {:03o}; dausos files hold credentials and must be mode 600",
+                        path.display(),
+                        mode
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = meta;
+            None
+        }
+        Err(error) => Some(format!("{}: cannot stat: {error}", path.display())),
+    }
 }
 
 /// Return human-readable problems that would make a location config fail to
@@ -384,7 +429,7 @@ fn install(args: Vec<String>) -> anyhow::Result<()> {
     // 3. Environment file with placeholder values only when missing.
     let env_path = std::env::var("TSSHD_ENV_FILE").unwrap_or_else(|_| "/etc/tsshd.env".to_string());
     if !std::path::Path::new(&env_path).exists() {
-        let template = "# Fill in before starting tsshd. Keep this file chmod 600.\nTS_AUTHKEY=\nTS_HOSTNAME=exitnode\nSURFSHARK_PRIVATE_KEY=\nKILL_SWITCH=true\nFAILOVER=true\nDATA_DIR=/var/lib/tsshd\nSTATUS_PORT=8787\n";
+        let template = "# Fill in before starting tsshd. Keep this file chmod 600.\nTS_AUTHKEY=\nTS_HOSTNAME=exitnode\nSURFSHARK_PRIVATE_KEY=\nKILL_SWITCH=true\nFAILOVER=true\nDATA_DIR=/var/lib/tsshd\nSTATUS_PORT=8787\nTUNNEL_BACKEND=wg-quick\nDAUSOS_BIN=/usr/local/bin/dausos-cli\nDAUSOS_OPTIONS=/etc/dausos/options.json\nDAUSOS_AUTH=/etc/dausos/auth.json\nDAUSOS_PQS_ROOT=/etc/dausos/pqs-root.pem\n";
         std::fs::write(&env_path, template).with_context(|| format!("write {env_path}"))?;
         #[cfg(unix)]
         {
