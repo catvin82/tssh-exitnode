@@ -186,6 +186,14 @@ sudo mkdir -p /var/lib/tsshd/configs
 #   optionally with comment headers shown by the API:
 #   # Name: Tokyo
 #   # Country: JP
+#
+#   Surfshark configs: download them from your Surfshark account (Manual /
+#   Advanced config download, or their API) — one .conf per location you want.
+#   IMPORTANT: the [Interface] PrivateKey inside each config must be the same
+#   keypair as SURFSHARK_PRIVATE_KEY in /etc/tsshd.env, otherwise Surfshark
+#   rejects the handshake and the tunnel never comes up. The setup script can
+#   install one for you at the end (it prompts for a .conf path); extra
+#   locations are just more <id>.conf files dropped into the configs dir.
 
 # 5. Start and inspect logs (JSON lines)
 sudo systemctl enable --now tsshd

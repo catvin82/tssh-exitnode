@@ -8,8 +8,8 @@
 #   3. installs a Rust toolchain via rustup if cargo is missing
 #   4. builds tsshd (release) and installs it to /usr/local/bin
 #   5. writes the systemd unit and enables the service
-#   6. prompts for TS_AUTHKEY and generates SURFSHARK_PRIVATE_KEY, then fills
-#      /etc/tsshd.env (mode 600)
+#   6. prompts for TS_AUTHKEY, generates SURFSHARK_PRIVATE_KEY, and installs
+#      a Surfshark WireGuard location config, then fills /etc/tsshd.env (600)
 # Safe to re-run: every step is idempotent and skips what is already done.
 #
 # Usage: sudo ./setup.sh [--no-start] [--skip-prompts] [--repo-dir DIR]
@@ -154,6 +154,26 @@ if [[ "$SKIP_PROMPTS" -eq 0 ]] && ! grep -qE '^TS_AUTHKEY=.+' "$ENV_FILE"; then
     else
       warn "could not generate a WireGuard key; set SURFSHARK_PRIVATE_KEY manually in ${ENV_FILE}"
     fi
+  fi
+fi
+
+# ── 6b. Surfshark WireGuard location configs ────────────────────────────────
+if [[ "$SKIP_PROMPTS" -eq 0 ]]; then
+  echo
+  log "Surfshark egress needs at least one WireGuard location config."
+  log "Get them from your Surfshark account (Manual/Advanced config download,"
+  log "or the API) — each is a plain wg-quick .conf file. The [Interface]"
+  log "PrivateKey in it must be the SAME keypair as SURFSHARK_PRIVATE_KEY above,"
+  log "or Surfshark will reject the handshake."
+  read -r -p "Path to a Surfshark .conf file (or Enter to skip): " CONF_PATH
+  if [[ -n "$CONF_PATH" && -f "$CONF_PATH" ]]; then
+    install -m 0600 "$CONF_PATH" "${STATE_DIR}/configs/default.conf"
+    log "installed ${STATE_DIR}/configs/default.conf"
+    log "add more locations by dropping <id>.conf files into ${STATE_DIR}/configs/"
+  elif [[ -n "$CONF_PATH" ]]; then
+    warn "file not found: $CONF_PATH — add configs to ${STATE_DIR}/configs/ manually later"
+  else
+    warn "skipped; place Surfshark .conf files in ${STATE_DIR}/configs/ before enabling egress"
   fi
 fi
 
