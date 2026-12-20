@@ -350,6 +350,7 @@ impl Daemon {
             egress_enabled: egress_on,
             tunnel: TunnelView {
                 phase: phase.as_str(),
+                backend: core.egress.backend.name().to_string(),
                 interface: self.cfg.egress_iface.clone(),
                 active_location: core.egress.status().active_location.clone(),
                 consecutive_failures: core.egress.status().consecutive_failures,
@@ -585,6 +586,8 @@ pub struct StatusSnapshot {
 #[derive(Debug, Clone, Serialize)]
 pub struct TunnelView {
     pub phase: &'static str,
+    /// Selected `TUNNEL_BACKEND` implementation (`wg-quick` or `dausos`).
+    pub backend: String,
     pub interface: String,
     pub active_location: Option<String>,
     pub consecutive_failures: u32,

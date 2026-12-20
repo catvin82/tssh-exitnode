@@ -131,6 +131,10 @@ KILL_SWITCH=true
 FAILOVER=true
 DATA_DIR=/var/lib/tsshd
 STATUS_PORT=8787
+# Optional LAN web UI (read-only status page); leave disabled by default.
+WEBUI_ENABLED=false
+WEBUI_BIND=0.0.0.0:8787
+WEBUI_TOKEN=
 # Optional interface overrides:
 # EGRESS_IFACE=wg0
 # TAILNET_IFACE=tailscale0

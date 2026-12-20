@@ -16,6 +16,7 @@ mod tailscale;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -88,7 +89,48 @@ async fn validate_config() -> anyhow::Result<()> {
     println!("  tailnet_iface:  {}", cfg.tailnet_iface);
     println!("  upstream_iface: {}", cfg.upstream_iface);
     println!("  tunnel_backend: {}", cfg.tunnel_backend);
+    println!(
+        "  webui:          {} (bind {}, token {})",
+        if cfg.webui_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        cfg.webui_bind,
+        if cfg.webui_token.is_some() {
+            "set"
+        } else {
+            "not set"
+        }
+    );
     let mut problems = 0usize;
+    let mut warnings = 0usize;
+    if cfg.webui_enabled {
+        // The web UI is intentionally LAN-reachable; without a token anyone
+        // on the network who can reach WEBUI_BIND can read the status page.
+        // This is a warning, not an error: a trusted single-host LAN may be
+        // fine with it, and the daemon must still start.
+        if cfg.webui_token.is_none() {
+            warnings += 1;
+            println!(
+                "  WARNING: WEBUI_ENABLED=true but WEBUI_TOKEN is empty; the web UI on {} is reachable from the whole LAN without authentication (read-only status, but it reveals interface names, locations and error text). Set WEBUI_TOKEN or bind WEBUI_BIND to 127.0.0.1",
+                cfg.webui_bind
+            );
+        }
+        if cfg.webui_bind.ip().is_unspecified() {
+            warnings += 1;
+            println!(
+                "  WARNING: WEBUI_BIND {} listens on every interface; confirm the host firewall and that this LAN is trusted",
+                cfg.webui_bind
+            );
+        }
+        if cfg.webui_bind.port() == cfg.status_port {
+            println!(
+                "  note: WEBUI_BIND port {} equals STATUS_PORT; that is fine because the web UI has its own listener",
+                cfg.webui_bind.port()
+            );
+        }
+    }
     if cfg.tunnel_backend == "dausos" {
         println!("  dausos_bin:     {}", cfg.dausos_bin);
         println!("  dausos_options: {}", cfg.dausos_options.display());
@@ -173,7 +215,11 @@ async fn validate_config() -> anyhow::Result<()> {
         }
     }
     if problems == 0 {
-        println!("configuration OK");
+        if warnings > 0 {
+            println!("configuration OK with {warnings} warning(s); review them above");
+        } else {
+            println!("configuration OK");
+        }
     } else {
         println!("{problems} problem(s) found; fix the warnings above");
     }
@@ -358,6 +404,48 @@ async fn run() -> anyhow::Result<()> {
         })
     };
 
+    // Optional LAN web UI: its own listener on WEBUI_BIND (default
+    // 0.0.0.0:8787), independent of the tailnet-only status API so it stays
+    // reachable even when the status API is bound to a loopback/tailnet IP.
+    // A bind failure is retried and never takes the exit node down.
+    let webui_task = if cfg.webui_enabled {
+        let addr = cfg.webui_bind;
+        let token: Option<Arc<str>> = cfg.webui_token.as_deref().map(Arc::from);
+        if token.is_none() {
+            tracing::warn!(
+                target: "tsshd::main",
+                %addr,
+                "WEBUI_ENABLED=true without WEBUI_TOKEN; the web UI is reachable from the LAN without authentication"
+            );
+        }
+        let daemon = daemon.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                if daemon
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return;
+                }
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(listener) => {
+                        if let Err(error) =
+                            api::serve_webui(listener, daemon.clone(), addr, token.clone()).await
+                        {
+                            tracing::error!(target: "tsshd::main", %error, %addr, "web UI stopped with error; retrying");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(target: "tsshd::main", %error, %addr, "could not bind web UI on WEBUI_BIND; retrying");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }))
+    } else {
+        None
+    };
+
     tracing::info!(target: "tsshd::main", event = "state_change", component = "daemon", to = "running", pid = std::process::id(), "tsshd started");
 
     let mut http_task = http_task;
@@ -376,6 +464,9 @@ async fn run() -> anyhow::Result<()> {
     health.abort();
     ts_loop.abort();
     http_task.abort();
+    if let Some(task) = webui_task {
+        task.abort();
+    }
     Ok(())
 }
 
@@ -429,8 +520,7 @@ fn install(args: Vec<String>) -> anyhow::Result<()> {
     // 3. Environment file with placeholder values only when missing.
     let env_path = std::env::var("TSSHD_ENV_FILE").unwrap_or_else(|_| "/etc/tsshd.env".to_string());
     if !std::path::Path::new(&env_path).exists() {
-        let template = "# Fill in before starting tsshd. Keep this file chmod 600.\nTS_AUTHKEY=\nTS_HOSTNAME=exitnode\nSURFSHARK_PRIVATE_KEY=\nKILL_SWITCH=true\nFAILOVER=true\nDATA_DIR=/var/lib/tsshd\nSTATUS_PORT=8787\nTUNNEL_BACKEND=wg-quick\nDAUSOS_BIN=/usr/local/bin/dausos-cli\nDAUSOS_OPTIONS=/etc/dausos/options.json\nDAUSOS_AUTH=/etc/dausos/auth.json\nDAUSOS_PQS_ROOT=/etc/dausos/pqs-root.pem\n";
-        std::fs::write(&env_path, template).with_context(|| format!("write {env_path}"))?;
+        std::fs::write(&env_path, env_template()).with_context(|| format!("write {env_path}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -458,6 +548,33 @@ fn install(args: Vec<String>) -> anyhow::Result<()> {
     }
     println!("Install complete.");
     Ok(())
+}
+
+/// Placeholder `/etc/tsshd.env` written by `install()`. No real credentials,
+/// and every key in [`tsshd_core::config::CONFIG_KEYS`] is represented.
+fn env_template() -> String {
+    [
+        "# Fill in before starting tsshd. Keep this file chmod 600.",
+        "TS_AUTHKEY=",
+        "TS_HOSTNAME=exitnode",
+        "SURFSHARK_PRIVATE_KEY=",
+        "KILL_SWITCH=true",
+        "FAILOVER=true",
+        "DATA_DIR=/var/lib/tsshd",
+        "STATUS_PORT=8787",
+        "# Optional LAN web UI (read-only status page). Defaults shown.",
+        "# Keep WEBUI_TOKEN empty to disable auth; set it for anything but a trusted LAN.",
+        "WEBUI_ENABLED=false",
+        "WEBUI_BIND=0.0.0.0:8787",
+        "WEBUI_TOKEN=",
+        "TUNNEL_BACKEND=wg-quick",
+        "DAUSOS_BIN=/usr/local/bin/dausos-cli",
+        "DAUSOS_OPTIONS=/etc/dausos/options.json",
+        "DAUSOS_AUTH=/etc/dausos/auth.json",
+        "DAUSOS_PQS_ROOT=/etc/dausos/pqs-root.pem",
+        "",
+    ]
+    .join("\n")
 }
 
 fn run_inherit(program: &str, args: &[&str]) -> anyhow::Result<()> {
@@ -506,5 +623,35 @@ mod tests {
         assert!(unit.contains("EnvironmentFile=-/etc/tsshd.env\n"));
         assert!(unit.contains("Restart=always\n"));
         assert!(unit.contains("WantedBy=multi-user.target\n"));
+    }
+
+    #[test]
+    fn env_template_documents_every_webui_key() {
+        let template = env_template();
+        for line in [
+            "WEBUI_ENABLED=false\n",
+            "WEBUI_BIND=0.0.0.0:8787\n",
+            "WEBUI_TOKEN=\n",
+            "STATUS_PORT=8787\n",
+        ] {
+            assert!(template.contains(line), "template missing {line:?}");
+        }
+        // Placeholders only: no real credentials in the template.
+        assert!(template.contains("TS_AUTHKEY=\n"));
+        assert!(template.contains("SURFSHARK_PRIVATE_KEY=\n"));
+        // The three web UI keys are described in the installed template.
+        for key in ["WEBUI_ENABLED", "WEBUI_BIND", "WEBUI_TOKEN"] {
+            assert!(
+                template.contains(&format!("\n{key}=")),
+                "{key} missing from the installed env template"
+            );
+            assert!(tsshd_core::config::CONFIG_KEYS.contains(&key));
+        }
+        // The placeholder file itself parses, and leaves the UI disabled.
+        let parsed = Config::parse_dotenv(&template);
+        let cfg = Config::from_map(&parsed).expect("template must be valid config");
+        assert!(!cfg.webui_enabled);
+        assert_eq!(cfg.webui_bind.to_string(), "0.0.0.0:8787");
+        assert!(cfg.webui_token.is_none());
     }
 }

@@ -75,7 +75,8 @@ crates/
     daemon       shared state, transitions, firewall reconciliation
     tailscale    tailscaled child supervisor + `tailscale` CLI helpers
     egress       wg-quick tunnel backend and health probing
-    api          hyper HTTP/1 JSON API
+    api          hyper HTTP/1 JSON API + optional LAN web UI listener
+  tsshd/assets/  embedded web UI HTML (include_str!, no build step)
 setup.sh        idempotent host setup (tailscale, wireguard-tools, unit)
 .env.example    all supported environment variables
 ```
@@ -97,6 +98,9 @@ the environment override `.env` values. Unknown keys are ignored.
 | `HEALTH_INTERVAL` | no | `10` | Seconds between egress health probes. |
 | `DATA_DIR` | no | `/var/lib/tsshd` | Persistent state: `state.json`, cached configs in `configs/`. |
 | `STATUS_PORT` | no | `8787` | Port for the JSON API (must be ≥ 1024). Bound to the tailnet IPv4 only. |
+| `WEBUI_ENABLED` | no | `false` | Serve the read-only [web UI](#web-ui) on `WEBUI_BIND` (LAN reachable, separate listener). |
+| `WEBUI_BIND` | no | `0.0.0.0:8787` | Address for the web UI listener (`HOST:PORT`). Use `127.0.0.1:8787` to keep it host-local. |
+| `WEBUI_TOKEN` | no | — | Optional bearer token. When set, every web UI request needs `Authorization: Bearer <token>`. Empty = no auth. |
 | `EGRESS_IFACE` | no | `wg0` | Name of the tunnel interface (the actual kernel device; configs are staged as `<EGRESS_IFACE>.conf` before `wg-quick up`). |
 | `TAILNET_IFACE` | no | `tailscale0` | Name of the tailnet interface. |
 | `UPSTREAM_IFACE` | no | `eth0` | Internet-facing NIC used when bypassing the tunnel. |
@@ -182,7 +186,11 @@ The unit suites cover:
 * firewall rule generation for all four modes, interface-name validation, hook
   and teardown commands;
 * watchdog: the exact 2-minute threshold, streak reset on recovery, cooldown,
-  backup rotation, and reset semantics.
+  backup rotation, and reset semantics;
+* web UI: the embedded page is self-contained (no external assets), the HTML
+  route answers with `text/html` under a locked-down CSP, `/api/status` returns
+  the snapshot, and a configured `WEBUI_TOKEN` is enforced on the page and on
+  every JSON request (while the tailnet status API stays JSON-only).
 
 ## Prerequisites on a minimal Debian/Armbian install
 
@@ -293,6 +301,56 @@ curl http://<tailnet-ip>:8787/status
 curl -X POST http://<tailnet-ip>:8787/toggle
 curl -X POST http://<tailnet-ip>:8787/locations/tokyo
 ```
+
+## Web UI
+
+`WEBUI_ENABLED=true` adds a small, dark, mobile-friendly status page served
+from a **second listener** on `WEBUI_BIND` (default `0.0.0.0:8787`, i.e. reachable
+from your LAN). It is independent of the tailnet-only status API, so the API's
+default behavior is unchanged: it still binds only to the `100.64.0.0/10`
+tailnet IP, and the UI still works even when that bind is loopback-only or
+tailscale is not up yet.
+
+```bash
+WEBUI_ENABLED=true
+WEBUI_BIND=0.0.0.0:8787     # 127.0.0.1:8787 to keep it host-local
+WEBUI_TOKEN=                # empty = no auth
+```
+
+The page refreshes itself every 5 seconds and shows:
+
+* **Tunnel** — backend (`wg-quick` / `dausos`), health state
+  (`up` / `degraded` / `down` / `starting` / `restarting` / `stopped`),
+  interface, active location, restart and failure counters.
+* **Tailscale** — child phase, hostname, tailnet IP, whether the exit node is
+  advertised.
+* **Egress interface** — firewall mode (`active` / `blocked` / `bypass` / `off`),
+  device and upstream interface, kill-switch and failover settings.
+* **Last error** — `tunnel.last_error`, falling back to `tailscale.last_error`.
+* **Uptime**, cached locations (active one highlighted), and the
+  `warnings[]` banner (kill switch / bypass / no configs / not logged in).
+
+Endpoints on `WEBUI_BIND`:
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/` | The single-page UI (embedded HTML, no build step, no CDN). |
+| GET | `/api/status` | Read-only JSON snapshot the page polls. |
+
+The UI is **read-only**: there is no toggle/restart/location-switch endpoint on
+the web UI listener. Use the [status API](#status-api-tailnet-only) for actions.
+
+**Security.** The page is plain HTTP and, with an empty `WEBUI_TOKEN`, anyone
+who can reach `WEBUI_BIND` can read it — hostnames, tailnet IP, interface names,
+location ids and error strings (no keys or state contents). That is fine on a
+trusted single-LAN deployment and a bad idea on a shared or untrusted network.
+Set `WEBUI_TOKEN` to a long random value to require
+`Authorization: Bearer <token>` on **every** request, including the page itself;
+the browser cannot add that header to a typed URL, so the page then first shows
+a token form and keeps the token in `sessionStorage` only. Treat the token like
+a password, keep `/etc/tsshd.env` mode 600, and never commit a real value.
+`tsshd validate-config` warns (does not fail) when `WEBUI_ENABLED=true` and
+`WEBUI_TOKEN` is empty.
 
 ### Persisted data
 

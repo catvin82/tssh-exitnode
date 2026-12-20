@@ -2,17 +2,20 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 /// Default status port (tailnet-only HTTP endpoint).
 pub const DEFAULT_STATUS_PORT: u16 = 8787;
+/// Default port for the optional LAN web UI.
+pub const DEFAULT_WEBUI_PORT: u16 = 8787;
 /// Default hostname handed to `tailscaled`.
 pub const DEFAULT_HOSTNAME: &str = "exitnode";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     BadBool { key: &'static str, value: String },
+    BadBind { key: &'static str, value: String },
     BadPort { value: String },
     BadSeconds { key: &'static str, value: String },
     BadTunnelBackend { value: String },
@@ -26,6 +29,9 @@ impl fmt::Display for ConfigError {
                 f,
                 "invalid boolean for {key}: {value:?} (use true/false/1/0/yes/no)"
             ),
+            ConfigError::BadBind { key, value } => {
+                write!(f, "invalid socket address for {key}: {value:?}")
+            }
             ConfigError::BadPort { value } => write!(f, "invalid STATUS_PORT: {value:?}"),
             ConfigError::BadSeconds { key, value } => {
                 write!(f, "invalid number of seconds for {key}: {value:?}")
@@ -58,6 +64,12 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Port for the tailnet-only HTTP status endpoint.
     pub status_port: u16,
+    /// Serve the read-only web UI (disabled by default).
+    pub webui_enabled: bool,
+    /// Address the web UI listener binds to (default `0.0.0.0:8787`, LAN reachable).
+    pub webui_bind: SocketAddr,
+    /// Optional bearer token required on every web UI request.
+    pub webui_token: Option<String>,
     /// Interface name of the egress tunnel (default `wg0`).
     pub egress_iface: String,
     /// Interface name of the tailnet interface (default `tailscale0`).
@@ -95,6 +107,9 @@ impl Default for Config {
             failover: true,
             data_dir: PathBuf::from("/var/lib/tsshd"),
             status_port: DEFAULT_STATUS_PORT,
+            webui_enabled: false,
+            webui_bind: SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_WEBUI_PORT)),
+            webui_token: None,
             egress_iface: "wg0".to_string(),
             tailnet_iface: "tailscale0".to_string(),
             upstream_iface: "eth0".to_string(),
@@ -108,6 +123,18 @@ impl Default for Config {
             dausos_auth: PathBuf::from("/etc/dausos/auth.json"),
             dausos_pqs_root: PathBuf::from("/etc/dausos/pqs-root.pem"),
         }
+    }
+}
+
+/// Parse a `HOST:PORT` socket address for a listener. Port 0 is rejected
+/// because an ephemeral port would make the UI unreachable at a known address.
+pub fn parse_bind(key: &'static str, value: &str) -> Result<SocketAddr, ConfigError> {
+    match value.parse::<SocketAddr>() {
+        Ok(addr) if addr.port() != 0 => Ok(addr),
+        _ => Err(ConfigError::BadBind {
+            key,
+            value: value.to_string(),
+        }),
     }
 }
 
@@ -208,6 +235,11 @@ impl Config {
             return Err(ConfigError::Empty { key: "TS_HOSTNAME" });
         }
 
+        let webui_bind = match get("WEBUI_BIND") {
+            None => def.webui_bind,
+            Some(v) => parse_bind("WEBUI_BIND", v)?,
+        };
+
         let tunnel_backend = match get("TUNNEL_BACKEND") {
             None => def.tunnel_backend.clone(),
             Some(v) => match v {
@@ -228,6 +260,9 @@ impl Config {
             failover: bool_of("FAILOVER", def.failover)?,
             data_dir: get("DATA_DIR").map(PathBuf::from).unwrap_or(def.data_dir),
             status_port,
+            webui_enabled: bool_of("WEBUI_ENABLED", def.webui_enabled)?,
+            webui_bind,
+            webui_token: get("WEBUI_TOKEN").map(str::to_string),
             egress_iface: get("EGRESS_IFACE").unwrap_or(&def.egress_iface).to_string(),
             tailnet_iface: get("TAILNET_IFACE")
                 .unwrap_or(&def.tailnet_iface)
@@ -304,6 +339,9 @@ pub const CONFIG_KEYS: &[&str] = &[
     "FAILOVER",
     "DATA_DIR",
     "STATUS_PORT",
+    "WEBUI_ENABLED",
+    "WEBUI_BIND",
+    "WEBUI_TOKEN",
     "EGRESS_IFACE",
     "TAILNET_IFACE",
     "UPSTREAM_IFACE",
@@ -369,6 +407,74 @@ mod tests {
         assert_eq!(c.health_interval, 5);
         assert_eq!(c.egress_iface, "dausos");
         assert_eq!(c.upstream_iface, "end0");
+    }
+
+    #[test]
+    fn webui_defaults_to_disabled_on_lan_bind_without_token() {
+        let c = Config::from_map(&map(&[])).unwrap();
+        assert!(!c.webui_enabled);
+        assert_eq!(
+            c.webui_bind,
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_WEBUI_PORT))
+        );
+        assert_eq!(c.webui_bind.to_string(), "0.0.0.0:8787");
+        assert!(c.webui_token.is_none());
+    }
+
+    #[test]
+    fn parses_webui_overrides() {
+        let c = Config::from_map(&map(&[
+            ("WEBUI_ENABLED", "yes"),
+            ("WEBUI_BIND", "127.0.0.1:9001"),
+            ("WEBUI_TOKEN", "token-placeholder"),
+        ]))
+        .unwrap();
+        assert!(c.webui_enabled);
+        assert_eq!(c.webui_bind, "127.0.0.1:9001".parse().unwrap());
+        assert_eq!(c.webui_token.as_deref(), Some("token-placeholder"));
+    }
+
+    #[test]
+    fn webui_token_empty_means_no_auth() {
+        let c = Config::from_map(&map(&[("WEBUI_ENABLED", "true"), ("WEBUI_TOKEN", "")])).unwrap();
+        assert!(c.webui_enabled);
+        assert!(c.webui_token.is_none());
+    }
+
+    #[test]
+    fn rejects_bad_webui_inputs() {
+        assert!(matches!(
+            Config::from_map(&map(&[("WEBUI_ENABLED", "sometimes")])),
+            Err(ConfigError::BadBool {
+                key: "WEBUI_ENABLED",
+                ..
+            })
+        ));
+        for bad in [
+            "localhost:8787",
+            "0.0.0.0",
+            "0.0.0.0:0",
+            "999.1.1.1:80",
+            ":8787",
+        ] {
+            assert!(
+                matches!(
+                    Config::from_map(&map(&[("WEBUI_BIND", bad)])),
+                    Err(ConfigError::BadBind {
+                        key: "WEBUI_BIND",
+                        ..
+                    })
+                ),
+                "{bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn config_keys_cover_every_field_parsed_from_the_environment() {
+        for key in ["WEBUI_ENABLED", "WEBUI_BIND", "WEBUI_TOKEN", "STATUS_PORT"] {
+            assert!(CONFIG_KEYS.contains(&key), "{key} missing from CONFIG_KEYS");
+        }
     }
 
     #[test]

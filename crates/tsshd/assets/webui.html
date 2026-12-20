@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex">
+<title>tsshd status</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #121821;
+    --panel-2: #172130;
+    --line: #24303f;
+    --text: #e6edf5;
+    --muted: #8fa3b8;
+    --accent: #4cc2ff;
+    --ok: #3ddc84;
+    --warn: #ffb020;
+    --bad: #ff5c5c;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: max(16px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+    min-height: 100vh;
+  }
+  main { max-width: 980px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+    padding-bottom: 14px; margin-bottom: 18px; border-bottom: 1px solid var(--line);
+  }
+  h1 { font-size: 1.15rem; letter-spacing: .04em; margin: 0; font-weight: 650; }
+  h1 span { color: var(--muted); font-weight: 400; }
+  .spacer { flex: 1 1 auto; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 4px 11px; border-radius: 999px; font-size: .78rem;
+    background: var(--panel-2); border: 1px solid var(--line);
+    text-transform: uppercase; letter-spacing: .06em; white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .dot.bad { background: var(--bad); box-shadow: 0 0 8px var(--bad); }
+  .dot.off { background: var(--muted); }
+  .grid {
+    display: grid; gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  }
+  section.card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 14px 16px;
+  }
+  section.card h2 {
+    font-size: .74rem; text-transform: uppercase; letter-spacing: .1em;
+    color: var(--muted); margin: 0 0 10px; font-weight: 600;
+  }
+  dl { display: grid; grid-template-columns: minmax(96px, auto) 1fr; gap: 6px 12px; margin: 0; }
+  dt { color: var(--muted); font-size: .82rem; }
+  dd { margin: 0; font-family: var(--mono); font-size: .84rem; overflow-wrap: anywhere; }
+  dd.big { font-family: inherit; font-size: 1.05rem; font-weight: 600; }
+  .error { color: var(--bad); font-family: var(--mono); font-size: .82rem; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .muted { color: var(--muted); }
+  .ok { color: var(--ok); }
+  .warn { color: var(--warn); }
+  .bad { color: var(--bad); }
+  ul.plain { list-style: none; margin: 0; padding: 0; }
+  ul.plain li {
+    padding: 7px 0; border-bottom: 1px solid var(--line);
+    font-size: .86rem; display: flex; gap: 10px; align-items: baseline;
+  }
+  ul.plain li:last-child { border-bottom: 0; }
+  ul.plain li .tag {
+    font-size: .68rem; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--muted); border: 1px solid var(--line); border-radius: 5px;
+    padding: 1px 6px; flex: 0 0 auto;
+  }
+  ul.plain li.active .tag { color: var(--ok); border-color: var(--ok); }
+  #warnings:empty { display: none; }
+  #warnings { margin-top: 14px; }
+  #warnings .warning {
+    background: rgba(255, 176, 32, .08); border: 1px solid rgba(255, 176, 32, .35);
+    color: var(--warn); border-radius: 10px; padding: 10px 12px; font-size: .85rem;
+    margin-bottom: 8px;
+  }
+  #banner {
+    display: none; margin-bottom: 14px; border-radius: 10px; padding: 10px 12px;
+    font-size: .85rem; background: rgba(255, 92, 92, .1);
+    border: 1px solid rgba(255, 92, 92, .4); color: var(--bad);
+  }
+  footer {
+    margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--line);
+    color: var(--muted); font-size: .75rem; display: flex; flex-wrap: wrap; gap: 6px 16px;
+  }
+  footer code { font-family: var(--mono); font-size: .72rem; overflow-wrap: anywhere; }
+  @media (max-width: 520px) {
+    body { padding-left: 12px; padding-right: 12px; }
+    dl { grid-template-columns: 1fr; gap: 2px 0; }
+    dt { margin-top: 6px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>tsshd <span>exit node</span></h1>
+    <span class="pill" id="egress-pill"><span class="dot" id="egress-dot"></span><span id="egress-text">…</span></span>
+    <span class="spacer"></span>
+    <span class="pill"><span class="dot off"></span><span id="uptime">uptime —</span></span>
+  </header>
+
+  <div id="banner" role="status"></div>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Tunnel</h2>
+      <dl>
+        <dt>Backend</dt><dd id="tunnel-backend">—</dd>
+        <dt>Health</dt><dd id="tunnel-health" class="big">—</dd>
+        <dt>Interface</dt><dd id="tunnel-iface">—</dd>
+        <dt>Location</dt><dd id="tunnel-location">—</dd>
+        <dt>Restarts</dt><dd id="tunnel-restarts">—</dd>
+        <dt>Failures</dt><dd id="tunnel-failures">—</dd>
+      </dl>
+    </section>
+
+    <section class="card">
+      <h2>Tailscale</h2>
+      <dl>
+        <dt>State</dt><dd id="ts-phase" class="big">—</dd>
+        <dt>Hostname</dt><dd id="ts-hostname">—</dd>
+        <dt>Tailnet IP</dt><dd id="ts-ip">—</dd>
+        <dt>Exit node</dt><dd id="ts-exitnode">—</dd>
+      </dl>
+    </section>
+
+    <section class="card">
+      <h2>Egress interface</h2>
+      <dl>
+        <dt>Device</dt><dd id="fw-iface">—</dd>
+        <dt>State</dt><dd id="fw-mode" class="big">—</dd>
+        <dt>Upstream</dt><dd id="fw-upstream">—</dd>
+        <dt>Kill switch</dt><dd id="kill-switch">—</dd>
+        <dt>Failover</dt><dd id="failover">—</dd>
+      </dl>
+    </section>
+
+    <section class="card">
+      <h2>Last error</h2>
+      <div id="last-error" class="muted">none</div>
+    </section>
+
+    <section class="card">
+      <h2>Locations</h2>
+      <ul class="plain" id="locations"><li class="muted">—</li></ul>
+    </section>
+  </div>
+
+  <div id="warnings"></div>
+
+  <footer>
+    <span>version <code id="version">—</code></span>
+    <span>refreshed <code id="refreshed">—</code></span>
+    <span>state <code id="state-file">—</code></span>
+    <span>api <code id="status-bind">—</code></span>
+  </footer>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  var TOKEN = sessionStorage.getItem("tsshd_webui_token") || "";
+  var HEALTH = {
+    up: ["ok", "up"],
+    degraded: ["warn", "degraded"],
+    down: ["bad", "down"],
+    starting: ["warn", "starting"],
+    restarting: ["warn", "restarting"],
+    stopped: ["off", "stopped"]
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function setText(id, value, className) {
+    var el = $(id);
+    if (!el) { return; }
+    el.textContent = value === null || value === undefined || value === "" ? "—" : String(value);
+    if (className !== undefined) { el.className = className; }
+  }
+
+  function duration(seconds) {
+    if (typeof seconds !== "number" || !isFinite(seconds) || seconds < 0) { return "—"; }
+    var s = Math.floor(seconds);
+    var d = Math.floor(s / 86400);
+    var h = Math.floor((s % 86400) / 3600);
+    var m = Math.floor((s % 3600) / 60);
+    var r = s % 60;
+    if (d > 0) { return d + "d " + h + "h"; }
+    if (h > 0) { return h + "h " + m + "m"; }
+    if (m > 0) { return m + "m " + r + "s"; }
+    return r + "s";
+  }
+
+  function banner(message) {
+    var el = $("banner");
+    if (!el) { return; }
+    if (!message) { el.style.display = "none"; el.textContent = ""; return; }
+    el.textContent = message;
+    el.style.display = "block";
+  }
+
+  function healthClass(phase) {
+    return HEALTH[String(phase || "").toLowerCase()] || ["off", phase || "unknown"];
+  }
+
+  function render(status) {
+    var tunnel = status.tunnel || {};
+    var ts = status.tailscale || {};
+    var fw = status.firewall || {};
+    var failover = status.failover || {};
+
+    var egressOn = status.egress_enabled === true;
+    setText("egress-text", "egress " + (status.egress || "?"));
+    $("egress-dot").className = "dot " + (egressOn ? "ok" : "off");
+    setText("uptime", "uptime " + duration(status.uptime_seconds));
+
+    setText("tunnel-backend", tunnel.backend);
+    var health = healthClass(tunnel.phase);
+    setText("tunnel-health", health[1], "big " + health[0]);
+    setText("tunnel-iface", tunnel.interface);
+    setText("tunnel-location", tunnel.active_location || (status.active_location || "none"));
+    setText("tunnel-restarts", tunnel.restarts);
+    setText("tunnel-failures", tunnel.consecutive_failures);
+
+    setText("ts-phase", ts.phase, "big " + (ts.tailnet_ip ? "ok" : "warn"));
+    setText("ts-hostname", ts.hostname);
+    setText("ts-ip", ts.tailnet_ip || "not joined");
+    setText("ts-exitnode", ts.advertise_exit_node ? "advertised" : "no");
+
+    setText("fw-iface", fw.egress_interface || tunnel.interface);
+    var mode = fw.mode || "unknown";
+    var modeClass = mode === "active" ? "ok" : (mode === "bypass" ? "warn" : (mode === "blocked" ? "bad" : "off"));
+    setText("fw-mode", mode, "big " + modeClass);
+    setText("fw-upstream", fw.upstream_interface);
+    setText("kill-switch", status.kill_switch ? "armed" : "off");
+    setText("failover", failover.enabled
+      ? "after " + failover.threshold_seconds + "s, probe " + failover.health_interval_seconds + "s"
+      : "disabled");
+
+    var lastError = tunnel.last_error || ts.last_error || "";
+    var errEl = $("last-error");
+    errEl.textContent = lastError || "none";
+    errEl.className = lastError ? "error" : "muted";
+
+    var list = $("locations");
+    list.textContent = "";
+    var locations = status.locations || [];
+    if (!locations.length) {
+      var empty = document.createElement("li");
+      empty.className = "muted";
+      empty.textContent = "no location configs";
+      list.appendChild(empty);
+    } else {
+      locations.forEach(function (loc) {
+        var li = document.createElement("li");
+        if (loc.active) { li.className = "active"; }
+        var tag = document.createElement("span");
+        tag.className = "tag";
+        tag.textContent = loc.active ? "active" : (loc.country || "backup");
+        var name = document.createElement("span");
+        name.textContent = loc.name || loc.id;
+        li.appendChild(tag);
+        li.appendChild(name);
+        list.appendChild(li);
+      });
+    }
+
+    var warnings = $("warnings");
+    warnings.textContent = "";
+    (status.warnings || []).forEach(function (text) {
+      var div = document.createElement("div");
+      div.className = "warning";
+      div.textContent = text;
+      warnings.appendChild(div);
+    });
+
+    setText("version", status.version);
+    setText("refreshed", new Date().toLocaleTimeString());
+    setText("state-file", status.state_file);
+    setText("status-bind", status.status_bind || "tailnet IP pending");
+  }
+
+  function fetchStatus() {
+    var headers = { "accept": "application/json" };
+    if (TOKEN) { headers["authorization"] = "Bearer " + TOKEN; }
+    return fetch("/api/status", { headers: headers, cache: "no-store" })
+      .then(function (res) {
+        if (res.status === 401 || res.status === 403) {
+          sessionStorage.removeItem("tsshd_webui_token");
+          TOKEN = "";
+          throw new Error("unauthorized: reload and enter the WEBUI_TOKEN again");
+        }
+        if (!res.ok) { throw new Error("status request failed: HTTP " + res.status); }
+        return res.json();
+      })
+      .then(function (status) {
+        banner("");
+        render(status);
+      })
+      .catch(function (error) {
+        banner("Cannot read status: " + error.message + " (retrying every 5s)");
+      });
+  }
+
+  fetchStatus();
+  setInterval(fetchStatus, 5000);
+})();
+</script>
+</body>
+</html>
