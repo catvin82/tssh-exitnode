@@ -31,7 +31,8 @@ WITH_DAUSOS=0
 DAUSOS_TAG="v1.1.0"
 DAUSOS_COMMIT="bfe7a4f015731e8c2e1a58c823078c824e20ac96"
 DAUSOS_DIR="/etc/dausos"
-GO_VERSION="1.23.4"
+# dausos-cli v1.1.0 go.mod requires go >= 1.27.4; keep this at or above that.
+GO_VERSION="1.27.5"
 
 log()  { printf '[setup] %s\n' "$*"; }
 warn() { printf '[setup] WARN: %s\n' "$*" >&2; }
