@@ -10,9 +10,11 @@
 #   5. writes the systemd unit and enables the service
 #   6. prompts for TS_AUTHKEY, generates SURFSHARK_PRIVATE_KEY, and installs
 #      a Surfshark WireGuard location config, then fills /etc/tsshd.env (600)
+#   7. with --dausos: installs Go and builds dausos-cli from the pinned tag
+#      on this machine (no Go toolchain needed for the default wg-quick path)
 # Safe to re-run: every step is idempotent and skips what is already done.
 #
-# Usage: sudo ./setup.sh [--no-start] [--skip-prompts] [--repo-dir DIR]
+# Usage: sudo ./setup.sh [--no-start] [--skip-prompts] [--repo-dir DIR] [--dausos]
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +25,13 @@ UNIT_NAME="tsshd.service"
 UNIT_PATH="/etc/systemd/system/${UNIT_NAME}"
 DO_START=1
 SKIP_PROMPTS=0
+WITH_DAUSOS=0
+
+# Pinned dausos-cli release (bump deliberately, never track main).
+DAUSOS_TAG="v1.1.0"
+DAUSOS_COMMIT="bfe7a4f015731e8c2e1a58c823078c824e20ac96"
+DAUSOS_DIR="/etc/dausos"
+GO_VERSION="1.23.4"
 
 log()  { printf '[setup] %s\n' "$*"; }
 warn() { printf '[setup] WARN: %s\n' "$*" >&2; }
@@ -31,6 +40,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-start) DO_START=0 ;;
     --skip-prompts) SKIP_PROMPTS=1 ;;
+    --dausos) WITH_DAUSOS=1 ;;
     --repo-dir) REPO_DIR="$2"; shift ;;
     -h|--help)
       sed -n '2,15p' "$0"; exit 0 ;;
@@ -174,6 +184,61 @@ if [[ "$SKIP_PROMPTS" -eq 0 ]]; then
     warn "file not found: $CONF_PATH — add configs to ${STATE_DIR}/configs/ manually later"
   else
     warn "skipped; place Surfshark .conf files in ${STATE_DIR}/configs/ before enabling egress"
+  fi
+fi
+
+# ── 6c. dausos backend (opt-in): Go + pinned dausos-cli build ───────────────
+if [[ "$WITH_DAUSOS" -eq 1 ]]; then
+  if command -v go >/dev/null 2>&1; then
+    log "go already installed: $(go version)"
+  else
+    ARCH="$(uname -m)"
+    case "$ARCH" in
+      x86_64) GOARCH=amd64 ;;
+      aarch64|arm64) GOARCH=arm64 ;;
+      *) warn "unsupported architecture for Go: $ARCH"; GOARCH="" ;;
+    esac
+    if [[ -n "$GOARCH" ]]; then
+      log "installing go ${GO_VERSION} (linux-${GOARCH})"
+      curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${GOARCH}.tar.gz" \
+        | tar -C /usr/local -xz
+      ln -sf /usr/local/go/bin/go /usr/local/bin/go
+      ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+    fi
+  fi
+  if command -v go >/dev/null 2>&1; then
+    DAUSOS_SRC="/usr/local/src/dausos-cli"
+    if [[ ! -d "$DAUSOS_SRC/.git" ]]; then
+      git clone --depth 1 --branch "$DAUSOS_TAG" https://github.com/surfshark/dausos-cli.git "$DAUSOS_SRC"
+    fi
+    (cd "$DAUSOS_SRC" && git fetch --depth 1 origin "$DAUSOS_COMMIT" >/dev/null 2>&1 || true)
+    ACTUAL="$(cd "$DAUSOS_SRC" && git rev-parse HEAD)"
+    if [[ "$ACTUAL" != "$DAUSOS_COMMIT" ]]; then
+      warn "dausos source is at $ACTUAL, expected $DAUSOS_COMMIT — aborting dausos build"
+    else
+      log "building dausos-cli ${DAUSOS_TAG} (this can take a few minutes)"
+      (cd "$DAUSOS_SRC" && go build -trimpath -o /usr/local/bin/dausos-cli ./cmd/dausos-cli)
+      install -m 0755 /usr/local/bin/dausos-cli /usr/local/bin/dausos-cli
+      log "installed /usr/local/bin/dausos-cli"
+    fi
+  else
+    warn "go unavailable; skipping dausos-cli build"
+  fi
+  install -d -m 0700 "$DAUSOS_DIR"
+  if [[ ! -f "$ENV_FILE" ]] || ! grep -qE '^TUNNEL_BACKEND=' "$ENV_FILE"; then
+    printf 'TUNNEL_BACKEND=dausos\nDAUSOS_OPTIONS=%s/options.json\nDAUSOS_AUTH=%s/auth.json\nDAUSOS_PQS_ROOT=%s/pqs-root.pem\n' \
+      "$DAUSOS_DIR" "$DAUSOS_DIR" "$DAUSOS_DIR" >> "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    log "set TUNNEL_BACKEND=dausos in ${ENV_FILE}"
+  fi
+  if [[ "$SKIP_PROMPTS" -eq 0 ]]; then
+    echo
+    log "dausos needs three files under ${DAUSOS_DIR} (all mode 600):"
+    log "  options.json  — client options; set \"firewall\": false and"
+    log "                  \"tun_name\" to your EGRESS_IFACE (default wg0)"
+    log "  auth.json     — {\"username\": ..., \"password\": ...}"
+    log "  pqs-root.pem  — post-quantum root certificate from Surfshark"
+    log "place them there, then: sudo chmod 600 ${DAUSOS_DIR}/*.json ${DAUSOS_DIR}/pqs-root.pem"
   fi
 fi
 
