@@ -1,0 +1,16 @@
+{
+  "name": "tsshd-webui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Bun + TypeScript source for the tsshd LAN status web UI (built to crates/tsshd/assets/*.html)",
+  "type": "module",
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
+  }
+}

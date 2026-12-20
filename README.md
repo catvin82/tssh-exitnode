@@ -76,7 +76,11 @@ crates/
     tailscale    tailscaled child supervisor + `tailscale` CLI helpers
     egress       wg-quick tunnel backend and health probing
     api          hyper HTTP/1 JSON API + optional LAN web UI listener
-  tsshd/assets/  embedded web UI HTML (include_str!, no build step)
+  tsshd/assets/  generated web UI HTML embedded via include_str! (do not edit)
+webui/          Bun + TypeScript source for the web UI (development-time only)
+  src/           typed modules: api, format, viewmodel, render, token, main, login
+  templates/     HTML shells with placeholders for the CSS and bundled JS
+  scripts/       build.ts (bun build -> inline JS/CSS -> crates/tsshd/assets/)
 setup.sh        idempotent host setup (tailscale, wireguard-tools, unit)
 .env.example    all supported environment variables
 ```
@@ -187,10 +191,13 @@ The unit suites cover:
   and teardown commands;
 * watchdog: the exact 2-minute threshold, streak reset on recovery, cooldown,
   backup rotation, and reset semantics;
-* web UI: the embedded page is self-contained (no external assets), the HTML
-  route answers with `text/html` under a locked-down CSP, `/api/status` returns
-  the snapshot, and a configured `WEBUI_TOKEN` is enforced on the page and on
-  every JSON request (while the tailnet status API stays JSON-only).
+* web UI: the embedded page is self-contained (no external assets, built from
+  `webui/` by Bun at development time), the HTML route answers with `text/html`
+  under a locked-down CSP, `/api/status` returns the snapshot, and a configured
+  `WEBUI_TOKEN` is enforced on the page and on every JSON request (while the
+  tailnet status API stays JSON-only). `cd webui && bun test` covers the UI
+  TypeScript logic (view model, formatting, token storage, bearer headers) and
+  checks the generated artifacts.
 
 ## Prerequisites on a minimal Debian/Armbian install
 
@@ -334,11 +341,40 @@ Endpoints on `WEBUI_BIND`:
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/` | The single-page UI (embedded HTML, no build step, no CDN). |
+| GET | `/` | The single-page UI (HTML built from `webui/`, embedded at compile time, no external assets or CDN). |
 | GET | `/api/status` | Read-only JSON snapshot the page polls. |
 
 The UI is **read-only**: there is no toggle/restart/location-switch endpoint on
 the web UI listener. Use the [status API](#status-api-tailnet-only) for actions.
+
+### Building the web UI
+
+The page logic lives in `webui/` as typed TypeScript modules (`src/api.ts`,
+`src/format.ts`, `src/viewmodel.ts`, `src/render.ts`, `src/token.ts`, plus the
+`src/main.ts` dashboard and `src/login.ts` token-form entry points). `bun build`
+bundles each entry point into a single inline script that `webui/scripts/build.ts`
+inlines, together with the CSS, into `crates/tsshd/assets/webui.html` and
+`crates/tsshd/assets/webui_login.html`. Those two generated HTML files are what
+the daemon embeds via `include_str!` — **do not edit them by hand**.
+
+Rebuilding the UI requires [Bun](https://bun.sh/install) (install with
+`curl -fsSL https://bun.sh/install | bash`); **running `tsshd` does not**: the
+daemon only ships the generated HTML and never invokes Bun or Node at runtime.
+
+```bash
+cd webui
+bun install            # dev dependencies only (TypeScript / @types/bun)
+bun run build          # regenerate crates/tsshd/assets/webui*.html
+bun test               # unit tests for the UI logic and built artifacts
+bun run typecheck      # tsc --noEmit
+bun scripts/build.ts --check   # fail if the committed artifacts are out of date
+```
+
+`bun run build` keeps the inline JS unminified so the asset tests in
+`crates/tsshd/src/api.rs` can assert on readable identifiers
+(`setInterval(fetchStatus, 5000)`); `--minify` exists for size experiments but
+its output should not be committed. After rebuilding, run `cargo test` to
+verify the embedded artifacts still satisfy the Rust asset tests.
 
 **Security.** The page is plain HTTP and, with an empty `WEBUI_TOKEN`, anyone
 who can reach `WEBUI_BIND` can read it — hostnames, tailnet IP, interface names,
