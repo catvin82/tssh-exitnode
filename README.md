@@ -142,11 +142,34 @@ Security before first run: change the default image password (`passwd`), and
 either disable sshd (`sudo systemctl disable --now ssh`) or set
 `PasswordAuthentication no` in `/etc/ssh/sshd_config` with key-only access.
 
+## Getting the two secrets
+
+**TS_AUTHKEY** — from your tailnet, not from anywhere in this repo:
+
+1. Go to login.tailscale.com → Settings → Keys.
+2. Click *Generate auth key*, give it a name, pick an expiration, and tag it
+   `tag:exit-node` so the ACL can reference it.
+3. Make sure the tailnet policy grants exit-node approval for that tag
+   (`autoApprovers.exitNodes`), or approve the Pi manually in the admin console
+   after it joins.
+
+**SURFSHARK_PRIVATE_KEY** — generated locally by the daemon, not taken from
+your Surfshark account:
+
+```bash
+./target/release/tsshd generate-key
+# prints a fresh WireGuard keypair, e.g.:
+#   SURFSHARK_PRIVATE_KEY=<base64>
+```
+
+Paste the printed private value into `/etc/tsshd.env` as `SURFSHARK_PRIVATE_KEY`.
+Both values are secrets: keep `/etc/tsshd.env` at mode 600 and never commit it.
+
 ## Setup on the target host (Orange Pi 5, Debian/Ubuntu/Arch family)
 
 ```bash
 # 1. Clone and build (on the board or cross-compile aarch64)
-git clone <origin-url> tssh-exitnode
+git clone https://github.com/catvin82/tssh-exitnode.git tssh-exitnode
 cd tssh-exitnode
 cargo build --workspace --release
 
