@@ -124,6 +124,24 @@ The unit suites cover:
 * watchdog: the exact 2-minute threshold, streak reset on recovery, cooldown,
   backup rotation, and reset semantics.
 
+## Prerequisites on a minimal Debian/Armbian install
+
+A fresh minimal image has no C toolchain, so `cargo build` fails with
+`error: linker cc not found`. Install the build deps first:
+
+```bash
+sudo apt update
+sudo apt install -y build-essential pkg-config libssl-dev git curl
+```
+
+`build-essential` provides `cc`/`gcc` (the linker rustc needs); `pkg-config`
+and `libssl-dev` cover crates that link against system libraries. After that,
+`cargo build --workspace --release` works on the board.
+
+Security before first run: change the default image password (`passwd`), and
+either disable sshd (`sudo systemctl disable --now ssh`) or set
+`PasswordAuthentication no` in `/etc/ssh/sshd_config` with key-only access.
+
 ## Setup on the target host (Orange Pi 5, Debian/Ubuntu/Arch family)
 
 ```bash
