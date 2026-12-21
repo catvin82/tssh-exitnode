@@ -16,7 +16,7 @@ sudo ./setup.sh            # or: sudo ./setup.sh --dausos
 
 The script is idempotent; re-running fills in whatever is missing. The only things it can't do for you: paste your **TS_AUTHKEY** when prompted, and (for `--dausos`) write `/etc/dausos/auth.json` with your Surfshark account credentials yourself — the script never touches credentials beyond the prompts.
 
-Flags: `--no-start`, `--skip-prompts`, `--repo-dir DIR`, `--dausos`.
+Flags: `--no-start`, `--skip-prompts`, `--repo-dir DIR`, `--dausos`, `--pihole`.
 
 After setup: watch logs with `journalctl -u tsshd -f`, then on a client pick **Use exit node → `exitnode`** and check `curl ifconfig.io` returns a Surfshark IP.
 

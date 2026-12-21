@@ -14,9 +14,11 @@
 #      a Surfshark WireGuard location config, then fills /etc/tsshd.env (600)
 #   8. with --dausos: installs Go and builds dausos-cli from the pinned tag
 #      on this machine (no Go toolchain needed for the default wg-quick path)
+#   9. with --pihole: installs Pi-hole and makes it the tailnet's DNS server
+#      (ad blocking for every tailnet device; one admin-console step stays manual)
 # Safe to re-run: every step is idempotent and skips what is already done.
 #
-# Usage: sudo ./setup.sh [--no-start] [--skip-prompts] [--repo-dir DIR] [--dausos]
+# Usage: sudo ./setup.sh [--no-start] [--skip-prompts] [--repo-dir DIR] [--dausos] [--pihole]
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,6 +30,7 @@ UNIT_PATH="/etc/systemd/system/${UNIT_NAME}"
 DO_START=1
 SKIP_PROMPTS=0
 WITH_DAUSOS=0
+WITH_PIHOLE=0
 
 # Pinned dausos-cli release (bump deliberately, never track main).
 DAUSOS_TAG="v1.1.0"
@@ -44,9 +47,10 @@ while [[ $# -gt 0 ]]; do
     --no-start) DO_START=0 ;;
     --skip-prompts) SKIP_PROMPTS=1 ;;
     --dausos) WITH_DAUSOS=1 ;;
+    --pihole) WITH_PIHOLE=1 ;;
     --repo-dir) REPO_DIR="$2"; shift ;;
     -h|--help)
-      sed -n '2,15p' "$0"; exit 0 ;;
+      sed -n '2,16p' "$0"; exit 0 ;;
     *) warn "unknown argument: $1"; exit 2 ;;
   esac
   shift
@@ -392,6 +396,64 @@ if [[ "$DO_START" -eq 1 && -x "${INSTALL_DIR}/tsshd" ]] && command -v systemctl 
   fi
 else
   log "skipping service start"
+fi
+
+# ── 10. Pi-hole as tailnet DNS (opt-in) ──────────────────────────────────────
+# Turns this machine into a Pi-hole-style DNS blocker for the whole tailnet.
+# The final wiring (Tailscale admin console -> DNS -> nameservers) cannot be
+# scripted, so the script ends with exact instructions and the machine's IP.
+if [[ "$WITH_PIHOLE" -eq 1 ]]; then
+  if command -v pihole >/dev/null 2>&1; then
+    log "pi-hole already installed"
+  else
+    log "installing pi-hole (unattended, web UI on port 80)"
+    PH_IFACE="$(sed -n 's/^UPSTREAM_IFACE=//p' "$ENV_FILE" 2>/dev/null | head -1)"
+    if [[ -z "$PH_IFACE" ]]; then
+      PH_IFACE="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
+    fi
+    PH_IFACE="${PH_IFACE:-eth0}"
+    PIHOLE_INTERFACE="$PH_IFACE" \
+    PIHOLE_DNS_1="1.1.1.1" \
+    PIHOLE_DNS_2="9.9.9.9" \
+    QUERY_LOGGING=false \
+    INSTALL_WEB_SERVER=true \
+    INSTALL_WEB_INTERFACE=true \
+    PIHOLE_SKIP_OS_CHECK=true \
+    curl -fsSL https://install.pi-hole.net | bash /dev/stdin --unattended \
+      || warn "pi-hole install failed — install it manually, then re-run this script"
+  fi
+  if command -v pihole >/dev/null 2>&1; then
+    # Tailnet clients arrive on tailscale0; the default LOCAL listening mode
+    # would refuse them. ALL listens on every interface and permits all
+    # origins — safe here because nothing is port-forwarded off this machine.
+    FTL_CONF="/etc/pihole/pihole.toml"
+    if [[ -f "$FTL_CONF" ]] && grep -q '^listeningMode' "$FTL_CONF"; then
+      sed -i 's/^listeningMode = "LOCAL"/listeningMode = "ALL"/' "$FTL_CONF"
+      pihole restartdns >/dev/null 2>&1 || systemctl restart pihole-FTL >/dev/null 2>&1 || true
+      log "pi-hole listeningMode set to ALL (accepts tailnet clients)"
+    else
+      warn "could not set listeningMode automatically; in the pi-hole web UI: Settings -> DNS -> Permit all connections"
+    fi
+    if [[ "$SKIP_PROMPTS" -eq 0 ]]; then
+      read -r -s -p "Set a pi-hole web password (Enter to skip): " PH_PW; echo
+      if [[ -n "$PH_PW" ]]; then
+        pihole setpassword "$PH_PW" >/dev/null 2>&1 \
+          && log "pi-hole web password set" \
+          || warn "could not set the password; run: sudo pihole setpassword"
+      else
+        warn "no web password set; run: sudo pihole setpassword"
+      fi
+    else
+      warn "set a pi-hole web password later: sudo pihole setpassword"
+    fi
+    PH_TS_IP="$(tailscale ip -4 2>/dev/null | head -1 || true)"
+    echo
+    log "One manual step remains (Tailscale admin console, not scriptable):"
+    log "  DNS -> Nameservers -> Add nameserver -> Custom -> ${PH_TS_IP:-<this machine's tailscale IP>}"
+    log "  Save, then enable 'Override DNS servers' (keep MagicDNS on)."
+    log "  Admin UI: http://<this machine's LAN IP>/admin/"
+    log "  Caveats: DNS stops while this machine is off; apps with DNS-over-HTTPS on bypass it."
+  fi
 fi
 
 log "setup complete"
