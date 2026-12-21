@@ -238,8 +238,8 @@ if [[ "$WITH_DAUSOS" -eq 1 ]]; then
       warn "dausos source is at $ACTUAL, expected $DAUSOS_COMMIT — aborting dausos build"
     else
       log "building dausos-cli ${DAUSOS_TAG} (this can take a few minutes)"
-      (cd "$DAUSOS_SRC" && go build -trimpath -o /usr/local/bin/dausos-cli ./cmd/dausos-cli)
-      install -m 0755 /usr/local/bin/dausos-cli /usr/local/bin/dausos-cli
+      # dausos-cli's main package lives at the repo root (`go build -o dausos-cli .`)
+      (cd "$DAUSOS_SRC" && go build -trimpath -o /usr/local/bin/dausos-cli .)
       log "installed /usr/local/bin/dausos-cli"
     fi
   else
