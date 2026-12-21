@@ -6,11 +6,13 @@
 #      libssl-dev, git, curl, wireguard-tools, iptables)
 #   2. installs tailscale if missing
 #   3. installs a Rust toolchain via rustup if cargo is missing
-#   4. builds tsshd (release) and installs it to /usr/local/bin
-#   5. writes the systemd unit and enables the service
-#   6. prompts for TS_AUTHKEY, generates SURFSHARK_PRIVATE_KEY, and installs
+#   4. rebuilds webui assets if bun is available (skipped otherwise: the
+#      committed assets are embedded in the binary, so no bun is required)
+#   5. builds tsshd (release) and installs it to /usr/local/bin
+#   6. writes the systemd unit and enables the service
+#   7. prompts for TS_AUTHKEY, generates SURFSHARK_PRIVATE_KEY, and installs
 #      a Surfshark WireGuard location config, then fills /etc/tsshd.env (600)
-#   7. with --dausos: installs Go and builds dausos-cli from the pinned tag
+#   8. with --dausos: installs Go and builds dausos-cli from the pinned tag
 #      on this machine (no Go toolchain needed for the default wg-quick path)
 # Safe to re-run: every step is idempotent and skips what is already done.
 #
@@ -104,7 +106,18 @@ else
   log "rust already installed: $(cargo --version 2>/dev/null || true)"
 fi
 
-# ── 4. build + install binary ────────────────────────────────────────────────
+# ── 4. webui assets (optional; committed assets are embedded, bun not needed) ─
+if command -v bun >/dev/null 2>&1 && [[ -f "${REPO_DIR}/webui/package.json" ]]; then
+  log "rebuilding webui assets with bun"
+  (cd "${REPO_DIR}/webui" && bun install --frozen-lockfile && bun run build) \
+    || warn "webui build failed; keeping the committed assets"
+elif [[ ! -f "${REPO_DIR}/crates/tsshd/assets/webui.html" ]]; then
+  warn "no webui assets found and bun unavailable; web UI will be absent from the binary"
+else
+  log "using committed webui assets (install bun to rebuild them)"
+fi
+
+# ── 5. build + install binary ────────────────────────────────────────────────
 BIN="${REPO_DIR}/target/release/tsshd"
 if [[ ! -x "$BIN" ]]; then
   log "building tsshd (release)"
@@ -118,7 +131,7 @@ else
   exit 1
 fi
 
-# ── 5. state directory and environment file ─────────────────────────────────
+# ── 6. state directory and environment file ─────────────────────────────────
 install -d -m 0750 "$STATE_DIR" "${STATE_DIR}/configs"
 
 if [[ ! -f "$ENV_FILE" ]]; then
@@ -148,7 +161,7 @@ else
   chmod 600 "$ENV_FILE" || true
 fi
 
-# ── 6. secrets: prompt for TS_AUTHKEY, generate SURFSHARK_PRIVATE_KEY ───────
+# ── 7. secrets: prompt for TS_AUTHKEY, generate SURFSHARK_PRIVATE_KEY ───────
 if [[ "$SKIP_PROMPTS" -eq 0 ]] && ! grep -qE '^TS_AUTHKEY=.+' "$ENV_FILE"; then
   echo
   log "Two secrets are needed in ${ENV_FILE}:"
@@ -172,7 +185,7 @@ if [[ "$SKIP_PROMPTS" -eq 0 ]] && ! grep -qE '^TS_AUTHKEY=.+' "$ENV_FILE"; then
   fi
 fi
 
-# ── 6b. Surfshark WireGuard location configs ────────────────────────────────
+# ── 7b. Surfshark WireGuard location configs ────────────────────────────────
 if [[ "$SKIP_PROMPTS" -eq 0 ]]; then
   echo
   log "Surfshark egress needs at least one WireGuard location config."
@@ -192,7 +205,7 @@ if [[ "$SKIP_PROMPTS" -eq 0 ]]; then
   fi
 fi
 
-# ── 6c. dausos backend (opt-in): Go + pinned dausos-cli build ───────────────
+# ── 7c. dausos backend (opt-in): Go + pinned dausos-cli build ───────────────
 if [[ "$WITH_DAUSOS" -eq 1 ]]; then
   if command -v go >/dev/null 2>&1; then
     log "go already installed: $(go version)"
@@ -247,7 +260,7 @@ if [[ "$WITH_DAUSOS" -eq 1 ]]; then
   fi
 fi
 
-# ── 7. systemd unit ─────────────────────────────────────────────────────────
+# ── 8. systemd unit ─────────────────────────────────────────────────────────
 if command -v systemctl >/dev/null 2>&1; then
   cat > "$UNIT_PATH" <<UNIT
 [Unit]
@@ -275,7 +288,7 @@ else
   warn "systemctl not found; skipped systemd unit installation"
 fi
 
-# ── 8. enable/start ────────────────────────────────────────────────────────
+# ── 9. enable/start ────────────────────────────────────────────────────────
 if [[ "$DO_START" -eq 1 && -x "${INSTALL_DIR}/tsshd" ]] && command -v systemctl >/dev/null 2>&1; then
   if grep -qE '^TS_AUTHKEY=.+' "$ENV_FILE"; then
     systemctl enable --now "$UNIT_NAME"

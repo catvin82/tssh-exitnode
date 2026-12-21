@@ -242,41 +242,37 @@ Both values are secrets: keep `/etc/tsshd.env` at mode 600 and never commit it.
 
 ## Setup on the target host (Orange Pi 5, Debian/Ubuntu/Arch family)
 
+One command does everything: `setup.sh` installs the packages, tailscale and
+Rust toolchain if missing, builds tsshd, writes the systemd unit, generates the
+WireGuard keypair, prompts for your secrets, and installs a Surfshark location
+config — then starts the service once `TS_AUTHKEY` is filled in. Add `--dausos`
+to also install Go and build the pinned dausos-cli on the board.
+
 ```bash
-# 1. Clone and build (on the board or cross-compile aarch64)
 git clone https://github.com/catvin82/tssh-exitnode.git tssh-exitnode
 cd tssh-exitnode
-cargo build --workspace --release
-
-# 2. Run the idempotent setup (installs tailscale + wireguard-tools + unit)
-sudo ./setup.sh --no-start
-
-# 3. Fill in secrets (placeholders, mode 600)
-sudo nano /etc/tsshd.env        # set TS_AUTHKEY, SURFSHARK_PRIVATE_KEY
-sudo chmod 600 /etc/tsshd.env
-
-# 4. Put WireGuard location configs under the data dir
-sudo mkdir -p /var/lib/tsshd/configs
-#   each <id>.conf is a plain wg-quick config (no `Name =` key in [Interface]),
-#   optionally with comment headers shown by the API:
-#   # Name: Tokyo
-#   # Country: JP
-#
-#   Surfshark configs: download them from your Surfshark account (Manual /
-#   Advanced config download, or their API) — one .conf per location you want.
-#   IMPORTANT: the [Interface] PrivateKey inside each config must be the same
-#   keypair as SURFSHARK_PRIVATE_KEY in /etc/tsshd.env, otherwise Surfshark
-#   rejects the handshake and the tunnel never comes up. The setup script can
-#   install one for you at the end (it prompts for a .conf path); extra
-#   locations are just more <id>.conf files dropped into the configs dir.
-
-# 5. Start and inspect logs (JSON lines)
-sudo systemctl enable --now tsshd
-journalctl -u tsshd -f
+sudo ./setup.sh            # or: sudo ./setup.sh --dausos
 ```
 
-`tsshd install` (built into the binary) does the same steps from Rust when you
-prefer a single binary. Both paths are idempotent.
+What the script handles for you:
+
+* build deps (`build-essential`, `pkg-config`, `libssl-dev`), tailscale, rustup
+* `cargo build --workspace --release` → `/usr/local/bin/tsshd`
+* web UI assets — rebuilt with bun if present; otherwise the committed assets
+  are embedded in the binary (bun is never needed at runtime)
+* `/etc/tsshd.env` template (mode 600), `SURFSHARK_PRIVATE_KEY` generated
+* prompts: paste your **TS_AUTHKEY** and the path to a Surfshark `.conf`
+* systemd unit + enable/start once `TS_AUTHKEY` is set
+
+Everything is idempotent — re-running just fills in what's missing. With
+`--dausos`, also place `options.json` / `auth.json` / `pqs-root.pem` under
+`/etc/dausos` (mode 600) as the script instructs; `auth.json` holds your
+Surfshark account credentials and is written by you, never by the script.
+
+To start manually later: `sudo systemctl enable --now tsshd`, then watch with
+`journalctl -u tsshd -f`. Extra locations are just more `<id>.conf` files
+dropped into `/var/lib/tsshd/configs/`; each must use the same keypair as
+`SURFSHARK_PRIVATE_KEY` or Surfshark rejects the handshake.
 
 ### Tailnet side
 
