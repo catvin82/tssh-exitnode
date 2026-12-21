@@ -71,8 +71,11 @@ else
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
       build-essential pkg-config libssl-dev git curl wireguard-tools iptables ca-certificates
   elif command -v dnf >/dev/null 2>&1; then
-    log "installing packages via dnf"
-    dnf install -y gcc make pkgconf-pkg-config openssl-devel git curl wireguard-tools iptables
+    log "installing packages via dnf (RHEL/Fedora/Rocky)"
+    dnf install -y gcc make pkgconf-pkg-config openssl-devel git curl wireguard-tools iptables || {
+      warn "dnf failed — on RHEL-family hosts wireguard-tools needs EPEL; try: sudo dnf install epel-release && retry"
+      exit 1
+    }
   elif command -v pacman >/dev/null 2>&1; then
     log "installing packages via pacman"
     pacman -S --needed --noconfirm base-devel pkgconf openssl git curl wireguard-tools iptables
