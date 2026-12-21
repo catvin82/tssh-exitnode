@@ -85,7 +85,7 @@ Rules that matter:
 | File | Purpose |
 |---|---|
 | `options.json` | dausos-cli client options (strict: unknown fields are rejected) |
-| `auth.json` | Surfshark account credentials: `{"username": "...", "password": "..."}` — written by you, never by the script |
+| `auth.json` | Surfshark service credentials: `{"username": "...", "password": "..."}`. These are NOT your email login: in the dashboard open Account -> Manual setup and use the username/password pair shown in the **OpenVPN or IKEv2** view (the WireGuard view only shows server/key data). The setup script (`--dausos`) prompts for them and writes this file |
 | `pqs-root.pem` | Surfshark's post-quantum root certificate; the only trust anchor dausos uses (system roots are never consulted) |
 
 `options.json` requirements enforced by `tsshd`:

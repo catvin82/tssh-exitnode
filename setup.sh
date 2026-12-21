@@ -92,11 +92,15 @@ else
   log "installing tailscale"
   curl -fsSL https://tailscale.com/install.sh | sh
 fi
+# tsshd spawns and supervises its own tailscaled child; a system tailscaled
+# service would fight over /var/run/tailscale/tailscaled.sock, so stop it.
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl enable --now tailscaled >/dev/null 2>&1 || systemctl enable --now tailscaled || warn "could not enable tailscaled via systemd"
-  systemctl enable --now tailscale.tailscaled 2>/dev/null || true
+  if systemctl is-enabled --quiet tailscaled 2>/dev/null || systemctl is-active --quiet tailscaled 2>/dev/null; then
+    systemctl disable --now tailscaled >/dev/null 2>&1 || true
+    log "disabled the system tailscaled service (tsshd manages its own tailscaled)"
+  fi
 else
-  warn "systemctl not found; start tailscaled manually"
+  warn "systemctl not found; make sure no other tailscaled instance is running"
 fi
 
 # ── 3. rust toolchain ────────────────────────────────────────────────────────
@@ -132,6 +136,25 @@ if [[ -x "$BIN" ]]; then
 else
   warn "tsshd binary not found at ${BIN}; build failed — fix the cargo errors and re-run"
   exit 1
+fi
+
+# ── 5b. kernel modules + forwarding for exit-node traffic ───────────────────
+# Debian ships netfilter modules unloaded until first use; without them the
+# MASQUERADE rule fails with "No chain/target/match by that name".
+for mod in iptable_nat nf_nat xt_mark; do
+  modprobe "$mod" 2>/dev/null || true
+done
+if [[ -d /etc/modules-load.d ]]; then
+  printf 'iptable_nat\nnf_nat\nxt_mark\n' > /etc/modules-load.d/tsshd.conf
+fi
+# Exit nodes need IPv6 forwarding too, or tailscale warns and routes break.
+if [[ -d /etc/sysctl.d ]]; then
+  cat > /etc/sysctl.d/99-tailscale.conf <<'SYSCTL'
+net.ipv4.ip_forward=1
+net.ipv6.conf.all.forwarding=1
+SYSCTL
+  sysctl --system >/dev/null 2>&1 || true
+  log "applied forwarding sysctls (/etc/sysctl.d/99-tailscale.conf)"
 fi
 
 # ── 6. state directory and environment file ─────────────────────────────────
@@ -257,8 +280,13 @@ if [[ "$WITH_DAUSOS" -eq 1 ]]; then
     log "Generating the three dausos files under ${DAUSOS_DIR} (all mode 600)."
 
     # --- auth.json: Surfshark account credentials ---------------------------
-    read -r -p "Surfshark account username: " SS_USER
-    read -r -s -p "Surfshark account password: " SS_PASS; echo
+    log "These are NOT your email login. In the Surfshark dashboard open"
+    log "Account -> Manual setup and switch the protocol view to OpenVPN or"
+    log "IKEv2 — those views show a service username + password pair."
+    log "(The WireGuard view only shows server/key data; dausos needs the"
+    log "OpenVPN/IKEv2 credentials.)"
+    read -r -p "Surfshark service username (Manual setup, OpenVPN/IKEv2 view): " SS_USER
+    read -r -s -p "Surfshark service password: " SS_PASS; echo
     if [[ -n "$SS_USER" && -n "$SS_PASS" ]]; then
       umask 077
       cat > "${DAUSOS_DIR}/auth.json" <<AUTHJSON
