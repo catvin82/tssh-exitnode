@@ -254,12 +254,75 @@ if [[ "$WITH_DAUSOS" -eq 1 ]]; then
   fi
   if [[ "$SKIP_PROMPTS" -eq 0 ]]; then
     echo
-    log "dausos needs three files under ${DAUSOS_DIR} (all mode 600):"
-    log "  options.json  — client options; set \"firewall\": false and"
-    log "                  \"tun_name\" to your EGRESS_IFACE (default wg0)"
-    log "  auth.json     — {\"username\": ..., \"password\": ...}"
-    log "  pqs-root.pem  — post-quantum root certificate from Surfshark"
-    log "place them there, then: sudo chmod 600 ${DAUSOS_DIR}/*.json ${DAUSOS_DIR}/pqs-root.pem"
+    log "Generating the three dausos files under ${DAUSOS_DIR} (all mode 600)."
+
+    # --- auth.json: Surfshark account credentials ---------------------------
+    read -r -p "Surfshark account username: " SS_USER
+    read -r -s -p "Surfshark account password: " SS_PASS; echo
+    if [[ -n "$SS_USER" && -n "$SS_PASS" ]]; then
+      umask 077
+      cat > "${DAUSOS_DIR}/auth.json" <<AUTHJSON
+{
+  "username": "${SS_USER}",
+  "password": "${SS_PASS}"
+}
+AUTHJSON
+      chmod 600 "${DAUSOS_DIR}/auth.json"
+      log "wrote ${DAUSOS_DIR}/auth.json (mode 600)"
+    else
+      warn "skipped auth.json; write {\"username\": ..., \"password\": ...} to ${DAUSOS_DIR}/auth.json yourself (mode 600)"
+    fi
+
+    # --- options.json: server + tunnel settings ------------------------------
+    read -r -p "Dausos server hostname [us-lax.prod.surfshark.com]: " DS_HOST
+    DS_HOST="${DS_HOST:-us-lax.prod.surfshark.com}"
+    read -r -p "Dausos server port [17000]: " DS_PORT
+    DS_PORT="${DS_PORT:-17000}"
+    UPSTREAM_IFACE_VAL="$(sed -n 's/^UPSTREAM_IFACE=//p' "$ENV_FILE" | head -1)"
+    GW_IFACE="${UPSTREAM_IFACE_VAL:-}"
+    if [[ -z "$GW_IFACE" ]]; then
+      GW_IFACE="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
+    fi
+    GW_IFACE="${GW_IFACE:-eth0}"
+    read -r -p "Gateway interface [${GW_IFACE}]: " DS_GW
+    DS_GW="${DS_GW:-$GW_IFACE}"
+    umask 077
+    cat > "${DAUSOS_DIR}/options.json" <<OPTIONSJSON
+{
+  "server_hostname": "${DS_HOST}",
+  "server_port": ${DS_PORT},
+  "alpn": ["dausos-pq/1"],
+  "pqs_root_file": "${DAUSOS_DIR}/pqs-root.pem",
+  "shared_aead_label": "some_sort_of_shared_secret_v1",
+  "gateway_interface": "${DS_GW}",
+  "tun_name": "wg0",
+  "dns": ["1.1.1.1", "1.0.0.1"],
+  "firewall": false
+}
+OPTIONSJSON
+    chmod 600 "${DAUSOS_DIR}/options.json"
+    log "wrote ${DAUSOS_DIR}/options.json (mode 600)"
+
+    # --- pqs-root.pem: Surfshark ML-DSA root certificate ---------------------
+    DS_ROOT="${DAUSOS_DIR}/pqs-root.pem"
+    EXPECT_FP="34:CF:5B:8B:77:10:34:26:8A:C3:A6:59:2E:4B:0B:49:6F:17:41:55:CF:D2:D5:F3:0A:BC:7C:7F:0B:8F:93:E9"
+    if [[ -f "$DS_ROOT" ]]; then
+      log "keeping existing ${DS_ROOT}"
+    elif command -v openssl >/dev/null 2>&1; then
+      log "downloading Surfshark ML-DSA root certificate"
+      curl -fsSL https://raw.githubusercontent.com/surfshark/dausos/main/surfshark-ml-dsa-root.pem -o "$DS_ROOT" \
+        && chmod 600 "$DS_ROOT"
+      FP="$(openssl pkey -pubout -in "$DS_ROOT" 2>/dev/null | openssl dgst -sha256 -c 2>/dev/null | sed 's/.*=//' || true)"
+      if [[ "$FP" == "$EXPECT_FP" ]]; then
+        log "root cert fingerprint verified: ${FP}"
+      elif [[ -n "$FP" ]]; then
+        warn "fingerprint mismatch (got ${FP}, expected ${EXPECT_FP}) — review ${DS_ROOT} before connecting"
+      else
+        warn "could not verify fingerprint; inspect ${DS_ROOT} manually"
+      fi
+    else
+      warn "openssl unavailable; place the Surfshark root PEM at ${DS_ROOT} yourself"
+    fi
   fi
 fi
 
