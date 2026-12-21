@@ -447,9 +447,12 @@ if [[ "$WITH_PIHOLE" -eq 1 ]]; then
       warn "set a pi-hole web password later: sudo pihole setpassword"
     fi
     PH_TS_IP="$(tailscale ip -4 2>/dev/null | head -1 || true)"
+    if [[ -z "$PH_TS_IP" ]]; then
+      PH_TS_IP="<the tailscale IP of this machine>"
+    fi
     echo
     log "One manual step remains (Tailscale admin console, not scriptable):"
-    log "  DNS -> Nameservers -> Add nameserver -> Custom -> ${PH_TS_IP:-<this machine's tailscale IP>}"
+    log "  DNS -> Nameservers -> Add nameserver -> Custom -> ${PH_TS_IP}"
     log "  Save, then enable 'Override DNS servers' (keep MagicDNS on)."
     log "  Admin UI: http://<this machine's LAN IP>/admin/"
     log "  Caveats: DNS stops while this machine is off; apps with DNS-over-HTTPS on bypass it."
