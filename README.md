@@ -29,7 +29,7 @@ After setup: watch logs with `journalctl -u tsshd -f`, then on a client pick **U
 
 ## Configuration
 
-All settings are environment variables in `/etc/tsshd.env` (mode 600) or the process environment; `.env` syntax is supported. **Full variable reference, file formats and examples: [Configuration wiki](https://github.com/catvin82/tssh-exitnode/wiki/Configuration).**
+All settings are environment variables in `/etc/tsshd.env` (mode 600) or the process environment; `.env` syntax is supported. **Full variable reference, file formats and examples: [Configuration wiki](docs/configuration.md).**
 
 Required in practice: `TS_AUTHKEY` (tailnet pre-auth key, tag it `tag:exit-node`) and `SURFSHARK_PRIVATE_KEY` (`tsshd generate-key` prints a fresh pair — the Surfshark location `.conf` files must use the same keypair). Everything else has sane defaults (`DATA_DIR=/var/lib/tsshd`, `STATUS_PORT=8787`, `EGRESS_IFACE=wg0`, …).
 
@@ -43,7 +43,7 @@ Required in practice: `TS_AUTHKEY` (tailnet pre-auth key, tag it `tag:exit-node`
 | `auth.json` | your Surfshark account username + password |
 | `pqs-root.pem` | Surfshark's post-quantum root certificate |
 
-`tsshd validate-config` prints the resolved config (no secrets) and warns when dausos files are missing or too open. Details in the [Configuration wiki](https://github.com/catvin82/tssh-exitnode/wiki/Configuration).
+`tsshd validate-config` prints the resolved config (no secrets) and warns when dausos files are missing or too open. Details in the [Configuration wiki](docs/configuration.md).
 
 ## Web UI
 
@@ -65,7 +65,7 @@ cargo build --workspace && cargo test --workspace   # 60 unit tests
 cd webui && bun install && bun test && bun run build  # UI logic + regenerate embedded assets
 ```
 
-Workspace: `crates/tsshd-core` (pure logic: config, state, firewall rules, watchdog), `crates/tsshd` (daemon: tailscale/egress supervisors, API, web UI), `webui/` (dev-time frontend source). Troubleshooting notes and the full manual verification checklist live in the [wiki](https://github.com/catvin82/tssh-exitnode/wiki).
+Workspace: `crates/tsshd-core` (pure logic: config, state, firewall rules, watchdog), `crates/tsshd` (daemon: tailscale/egress supervisors, API, web UI), `webui/` (dev-time frontend source). Troubleshooting notes and the full manual verification checklist live in the [docs/](docs/).
 
 ## License
 
