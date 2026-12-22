@@ -403,6 +403,25 @@ fi
 # The final wiring (Tailscale admin console -> DNS -> nameservers) cannot be
 # scripted, so the script ends with exact instructions and the machine's IP.
 if [[ "$WITH_PIHOLE" -eq 1 ]]; then
+  # Free port 53 for pi-hole BEFORE it starts. systemd-resolved's DNS stub
+  # listener binds 127.0.0.53:53 on many images; if it is running when pi-hole
+  # starts, dnsmasq cannot bind port 53 ("Address in use") and the resolver
+  # never comes up — which looks exactly like "DNS cuts off the internet".
+  # Disable the stub listener via a drop-in (resolved keeps running for
+  # everything else) so port 53 belongs to pi-hole.
+  RESOLVED_WAS_ACTIVE=0
+  if command -v systemctl >/dev/null 2>&1 \
+     && systemctl list-unit-files 2>/dev/null | grep -q '^systemd-resolved\.service'; then
+    if systemctl is-active --quiet systemd-resolved; then
+      RESOLVED_WAS_ACTIVE=1
+      install -d /etc/systemd/resolved.conf.d
+      printf '[Resolve]\nDNSStubListener=no\n' \
+        > /etc/systemd/resolved.conf.d/90-pi-hole-disable-stub-listener.conf
+      systemctl restart systemd-resolved >/dev/null 2>&1 \
+        || warn "could not restart systemd-resolved; port 53 may still be held"
+      log "disabled the systemd-resolved DNS stub listener (frees port 53 for pi-hole)"
+    fi
+  fi
   if command -v pihole >/dev/null 2>&1; then
     log "pi-hole already installed"
   else
@@ -424,15 +443,30 @@ if [[ "$WITH_PIHOLE" -eq 1 ]]; then
   fi
   if command -v pihole >/dev/null 2>&1; then
     # Tailnet clients arrive on tailscale0; the default LOCAL listening mode
-    # would refuse them. ALL listens on every interface and permits all
-    # origins — safe here because nothing is port-forwarded off this machine.
+    # would refuse them. Listen on every interface and permit all origins —
+    # safe here because the host firewall keeps it tailnet-only. The pihole.toml
+    # keys are indented, so match optional leading whitespace (a ^-anchored sed
+    # would silently miss them and leave the default LOCAL in place).
     FTL_CONF="/etc/pihole/pihole.toml"
-    if [[ -f "$FTL_CONF" ]] && grep -q '^listeningMode' "$FTL_CONF"; then
-      sed -i 's/^listeningMode = "LOCAL"/listeningMode = "ALL"/' "$FTL_CONF"
+    if [[ -f "$FTL_CONF" ]]; then
+      sed -i -E 's/^([[:space:]]*)interface[[:space:]]*=.*/\1interface = ""/' "$FTL_CONF"
+      sed -i -E 's/^([[:space:]]*)listeningMode[[:space:]]*=.*/\1listeningMode = "ALL"/' "$FTL_CONF"
       pihole restartdns >/dev/null 2>&1 || systemctl restart pihole-FTL >/dev/null 2>&1 || true
-      log "pi-hole listeningMode set to ALL (accepts tailnet clients)"
+      log "pi-hole set to listen on all interfaces (accepts tailnet clients)"
     else
-      warn "could not set listeningMode automatically; in the pi-hole web UI: Settings -> DNS -> Permit all connections"
+      warn "could not configure pi-hole listening; in the web UI: Settings -> DNS -> Permit all connections"
+    fi
+    # With the stub listener off, the host must not keep resolving through
+    # 127.0.0.53. Point /etc/resolv.conf at pi-hole on loopback so this machine
+    # keeps working DNS and resolves through pi-hole.
+    if [[ "$RESOLVED_WAS_ACTIVE" -eq 1 ]]; then
+      if [[ -L /etc/resolv.conf ]] || grep -q '127\.0\.0\.53' /etc/resolv.conf 2>/dev/null; then
+        if [[ -L /etc/resolv.conf ]]; then
+          rm -f /etc/resolv.conf
+        fi
+        printf 'nameserver 127.0.0.1\n' > /etc/resolv.conf
+        log "pointed /etc/resolv.conf at pi-hole (127.0.0.1)"
+      fi
     fi
     if [[ "$SKIP_PROMPTS" -eq 0 ]]; then
       read -r -s -p "Set a pi-hole web password (Enter to skip): " PH_PW; echo
