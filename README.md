@@ -47,7 +47,7 @@ Required in practice: `TS_AUTHKEY` (tailnet pre-auth key, tag it `tag:exit-node`
 
 ## Web UI
 
-`WEBUI_ENABLED=true` serves a dark, mobile-friendly status page from a second listener on `WEBUI_BIND` (default LAN-reachable), independent of the tailnet-only API. Optional bearer auth via `WEBUI_TOKEN`. The page is built from `webui/` (Bun + TypeScript) at development time and embedded in the binary — **bun is never needed at runtime**; `setup.sh` rebuilds assets only if bun happens to be installed.
+`WEBUI_ENABLED=true` serves a dark, mobile-friendly status page from a second listener on `WEBUI_BIND` (default LAN-reachable), independent of the tailnet-only API. Optional bearer auth via `WEBUI_TOKEN`. The page is built from `webui/` (Bun + TypeScript) at development time and embedded in the binary — **bun is never needed at runtime**; `setup.sh` rebuilds assets only if bun happens to be installed. `setup.sh --webui` flips `WEBUI_ENABLED=true`, generates a bearer token into `WEBUI_TOKEN` (an existing token is kept), restarts tsshd if it is running, and prints the URL — safe to re-run.
 
 ## Status API (tailnet only)
 

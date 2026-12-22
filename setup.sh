@@ -16,9 +16,11 @@
 #      on this machine (no Go toolchain needed for the default wg-quick path)
 #   9. with --pihole: installs Pi-hole and makes it the tailnet's DNS server
 #      (ad blocking for every tailnet device; one admin-console step stays manual)
+#   10. with --webui: enables the built-in status web UI with a generated
+#      bearer token (LAN-reachable by default; restrict via WEBUI_BIND)
 # Safe to re-run: every step is idempotent and skips what is already done.
 #
-# Usage: sudo ./setup.sh [--no-start] [--skip-prompts] [--repo-dir DIR] [--dausos] [--pihole]
+# Usage: sudo ./setup.sh [--no-start] [--skip-prompts] [--repo-dir DIR] [--dausos] [--pihole] [--webui]
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,6 +33,7 @@ DO_START=1
 SKIP_PROMPTS=0
 WITH_DAUSOS=0
 WITH_PIHOLE=0
+WITH_WEBUI=0
 
 # Pinned dausos-cli release (bump deliberately, never track main).
 DAUSOS_TAG="v1.1.0"
@@ -48,9 +51,10 @@ while [[ $# -gt 0 ]]; do
     --skip-prompts) SKIP_PROMPTS=1 ;;
     --dausos) WITH_DAUSOS=1 ;;
     --pihole) WITH_PIHOLE=1 ;;
+    --webui) WITH_WEBUI=1 ;;
     --repo-dir) REPO_DIR="$2"; shift ;;
     -h|--help)
-      sed -n '2,16p' "$0"; exit 0 ;;
+      sed -n '2,/^# Usage:/p' "$0"; exit 0 ;;
     *) warn "unknown argument: $1"; exit 2 ;;
   esac
   shift
@@ -491,6 +495,43 @@ if [[ "$WITH_PIHOLE" -eq 1 ]]; then
     log "  Admin UI: http://<this machine's LAN IP>/admin/"
     log "  Caveats: DNS stops while this machine is off; apps with DNS-over-HTTPS on bypass it."
   fi
+fi
+
+# ── 11. web UI (opt-in) ──────────────────────────────────────────────────────
+# Enables the built-in status web UI (embedded assets, no bun needed at runtime).
+# Idempotent: re-running is safe; an existing WEBUI_TOKEN is kept so previously
+# issued tokens keep working.
+if [[ "$WITH_WEBUI" -eq 1 ]]; then
+  if grep -qE '^WEBUI_ENABLED=' "$ENV_FILE"; then
+    sed -i 's|^WEBUI_ENABLED=.*|WEBUI_ENABLED=true|' "$ENV_FILE"
+  else
+    printf 'WEBUI_ENABLED=true\n' >> "$ENV_FILE"
+  fi
+  if ! grep -qE '^WEBUI_TOKEN=.+' "$ENV_FILE"; then
+    TOKEN="$(openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    if [[ -n "$TOKEN" ]]; then
+      sed -i "s|^WEBUI_TOKEN=.*|WEBUI_TOKEN=${TOKEN}|" "$ENV_FILE"
+      log "generated WEBUI_TOKEN (bearer auth enabled for the web UI)"
+    else
+      warn "could not generate WEBUI_TOKEN; set one in ${ENV_FILE} to protect the web UI"
+    fi
+  else
+    log "keeping existing WEBUI_TOKEN"
+  fi
+  chmod 600 "$ENV_FILE" || true
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$UNIT_NAME" 2>/dev/null; then
+    systemctl restart "$UNIT_NAME" >/dev/null 2>&1 \
+      && log "restarted ${UNIT_NAME} to apply the web UI settings" \
+      || warn "could not restart ${UNIT_NAME}; restart it to serve the web UI"
+  fi
+  WEBUI_BIND_VAL="$(sed -n 's/^WEBUI_BIND=//p' "$ENV_FILE" | head -1)"
+  WEBUI_PORT="${WEBUI_BIND_VAL##*:}"
+  LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  echo
+  log "web UI enabled — open http://${LAN_IP:-<this machine>}:${WEBUI_PORT}"
+  log "  bearer token: WEBUI_TOKEN in ${ENV_FILE} (send as Authorization: Bearer <token>)"
+  log "  note: WEBUI_BIND defaults to 0.0.0.0 (LAN-reachable). To keep it tailnet-only,"
+  log "  set WEBUI_BIND=<this machine's tailscale IP>:${WEBUI_PORT} or firewall the port."
 fi
 
 log "setup complete"
