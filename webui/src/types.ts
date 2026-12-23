@@ -1,5 +1,6 @@
-// Shapes of the JSON returned by `Daemon::snapshot()` (crates/tsshd/src/daemon.rs).
-// Keep in sync with the Rust `StatusSnapshot` views.
+// Shapes of the JSON returned by the tsshd web UI listener
+// (crates/tsshd/src/{daemon,api}.rs). Keep in sync with the Rust views:
+// `StatusSnapshot`, `LocationView`, `PiholeSummary` and the SSE payload.
 
 export interface TunnelView {
   phase: string;
@@ -56,9 +57,43 @@ export interface StatusSnapshot {
   firewall: FirewallView;
   locations: LocationView[];
   active_location: string | null;
+  /** Current dausos server (`host:port`), only when `TUNNEL_BACKEND=dausos`. */
+  dausos_server: string | null;
   bypass_warning: boolean;
   warnings: string[];
   status_bind: string | null;
   state_file: string;
   updated_at: number;
+}
+
+/** `GET /api/locations` envelope. */
+export interface LocationsResponse {
+  ok: boolean;
+  active: string | null;
+  locations: LocationView[];
+}
+
+/** Query tallies from the Pi-hole summary (omitted when logging is off). */
+export interface PiholeQueries {
+  total: number;
+  blocked: number;
+  percent_blocked: number;
+}
+
+/** `GET /api/pihole`: read-only summary; `available: false` when absent. */
+export interface PiholeSummary {
+  available: boolean;
+  version?: string;
+  ftl_running?: boolean;
+  domains_being_blocked?: number;
+  gravity_last_update?: number;
+  adlists?: number;
+  upstreams?: string[];
+  queries?: PiholeQueries;
+}
+
+/** One `{status, pihole}` pair pushed over `GET /api/events` (SSE). */
+export interface EventPayload {
+  status: StatusSnapshot;
+  pihole: PiholeSummary;
 }

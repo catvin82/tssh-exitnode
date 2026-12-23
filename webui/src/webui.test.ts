@@ -4,11 +4,24 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { POLL_INTERVAL_MS, STATUS_ENDPOINT, UnauthorizedError, requestStatus, statusHeaders } from "./api";
-import { duration, healthPhrase, modeTone } from "./format";
+import {
+  DAUSOS_SERVER_ENDPOINT,
+  EVENTS_ENDPOINT,
+  PIHOLE_ENDPOINT,
+  POLL_INTERVAL_MS,
+  STATUS_ENDPOINT,
+  UnauthorizedError,
+  eventsUrl,
+  postAction,
+  postDausosServer,
+  requestPihole,
+  requestStatus,
+  statusHeaders,
+} from "./api";
+import { duration, formatCount, formatUnix, healthPhrase, modeTone } from "./format";
 import { clearToken, loadToken, saveToken } from "./token";
-import type { StatusSnapshot } from "./types";
-import { buildViewModel } from "./viewmodel";
+import type { PiholeSummary, StatusSnapshot } from "./types";
+import { buildPiholeView, buildViewModel } from "./viewmodel";
 
 function memoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -67,11 +80,26 @@ function snapshot(overrides: Partial<StatusSnapshot> = {}): StatusSnapshot {
       { id: "nyc", name: "New York", country: null, active: false },
     ],
     active_location: "tokyo",
+    dausos_server: null,
     bypass_warning: false,
     warnings: [],
     status_bind: "100.64.0.10:8787",
     state_file: "/var/lib/tsshd/state.json",
     updated_at: 1,
+    ...overrides,
+  };
+}
+
+function piholeSummary(overrides: Partial<PiholeSummary> = {}): PiholeSummary {
+  return {
+    available: true,
+    version: "v6.7",
+    ftl_running: true,
+    domains_being_blocked: 234567,
+    gravity_last_update: 1797900000,
+    adlists: 3,
+    upstreams: ["1.1.1.1", "1.0.0.1"],
+    queries: { total: 31854, blocked: 3618, percent_blocked: 11.4 },
     ...overrides,
   };
 }
@@ -109,6 +137,25 @@ describe("format helpers", () => {
     expect(modeTone("off")).toBe("off");
     expect(modeTone("other")).toBe("off");
   });
+
+  test("formatCount groups thousands and rejects junk", () => {
+    expect(formatCount(0)).toBe("0");
+    expect(formatCount(999)).toBe("999");
+    expect(formatCount(31854)).toBe("31,854");
+    expect(formatCount(1234567)).toBe("1,234,567");
+    expect(formatCount(-5)).toBe("—");
+    expect(formatCount("10")).toBe("—");
+    expect(formatCount(undefined)).toBe("—");
+  });
+
+  test("formatUnix renders a local date-time or a dash", () => {
+    const ts = 1797900000;
+    expect(formatUnix(ts)).toBe(new Date(ts * 1000).toLocaleString());
+    expect(formatUnix(0)).toBe("—");
+    expect(formatUnix(-1)).toBe("—");
+    expect(formatUnix(null)).toBe("—");
+    expect(formatUnix("10")).toBe("—");
+  });
 });
 
 describe("view model (parity with the original page logic)", () => {
@@ -138,9 +185,11 @@ describe("view model (parity with the original page logic)", () => {
     expect(vm.lastError).toBe("");
     expect(vm.lastErrorClass).toBe("muted");
     expect(vm.locations).toEqual([
-      { active: true, tag: "active", name: "Tokyo" },
-      { active: false, tag: "backup", name: "New York" },
+      { id: "tokyo", active: true, tag: "active", name: "Tokyo" },
+      { id: "nyc", active: false, tag: "backup", name: "New York" },
     ]);
+    expect(vm.dausosServer).toBe("");
+    expect(vm.isDausos).toBe(false);
     expect(vm.warnings).toEqual([]);
     expect(vm.version).toBe("0.1.0-test");
     expect(vm.stateFile).toBe("/var/lib/tsshd/state.json");
@@ -192,7 +241,7 @@ describe("view model (parity with the original page logic)", () => {
     expect(vm.firewallModeClass).toBe("big warn");
     expect(vm.killSwitch).toBe("off");
     expect(vm.failover).toBe("disabled");
-    expect(vm.locations).toEqual([{ active: false, tag: "NL", name: "solo" }]);
+    expect(vm.locations).toEqual([{ id: "solo", active: false, tag: "NL", name: "solo" }]);
     expect(vm.warnings).toEqual(["BYPASS ACTIVE: x"]);
     expect(vm.statusBind).toBe("tailnet IP pending");
   });
@@ -206,6 +255,19 @@ describe("view model (parity with the original page logic)", () => {
     expect(vm.lastErrorClass).toBe("error");
   });
 
+  test("dausos server shows when the backend or snapshot says dausos", () => {
+    const vm = buildViewModel(snapshot({ dausos_server: "hk-hkg.prod.surfshark.com:17000" }));
+    expect(vm.dausosServer).toBe("hk-hkg.prod.surfshark.com:17000");
+    expect(vm.isDausos).toBe(true);
+
+    const base = snapshot();
+    const byBackend = buildViewModel(
+      snapshot({ tunnel: { ...base.tunnel, backend: "dausos" } }),
+    );
+    expect(byBackend.dausosServer).toBe("");
+    expect(byBackend.isDausos).toBe(true);
+  });
+
   test("tolerates missing sections and empty locations", () => {
     const partial = { egress: "on" } as unknown as StatusSnapshot;
     const vm = buildViewModel(partial);
@@ -214,7 +276,50 @@ describe("view model (parity with the original page logic)", () => {
     expect(vm.firewallMode).toBe("unknown");
     expect(vm.failover).toBe("disabled");
     expect(vm.locations).toEqual([]);
+    expect(vm.dausosServer).toBe("");
+    expect(vm.isDausos).toBe(false);
     expect(vm.warnings).toEqual([]);
+  });
+});
+
+describe("pihole view model", () => {
+  test("absent or unavailable renders no rows", () => {
+    expect(buildPiholeView(null)).toEqual({ available: false, rows: [] });
+    expect(buildPiholeView({ available: false })).toEqual({ available: false, rows: [] });
+    expect(buildPiholeView(undefined)).toEqual({ available: false, rows: [] });
+  });
+
+  test("full summary maps every row", () => {
+    const view = buildPiholeView(piholeSummary());
+    expect(view.available).toBe(true);
+    const labels = view.rows.map((row) => row.label);
+    expect(labels).toEqual([
+      "Version",
+      "FTL",
+      "Blocked domains",
+      "Gravity updated",
+      "Adlists",
+      "Upstreams",
+      "Queries",
+    ]);
+    expect(view.rows[0].value).toBe("v6.7");
+    expect(view.rows[1].value).toBe("running");
+    expect(view.rows[2].value).toBe("234,567");
+    expect(view.rows[3].value).toBe(formatUnix(1797900000));
+    expect(view.rows[4].value).toBe("3");
+    expect(view.rows[5].value).toBe("1.1.1.1, 1.0.0.1");
+    expect(view.rows[6].value).toBe("31,854 total · 3,618 blocked · 11.4%");
+  });
+
+  test("FTL stopped and missing queries are handled", () => {
+    const view = buildPiholeView(
+      piholeSummary({ ftl_running: false, queries: undefined, adlists: undefined }),
+    );
+    expect(view.available).toBe(true);
+    const labels = view.rows.map((row) => row.label);
+    expect(labels).not.toContain("Queries");
+    expect(labels).not.toContain("Adlists");
+    expect(view.rows.find((row) => row.label === "FTL")?.value).toBe("not running");
   });
 });
 
@@ -280,6 +385,68 @@ describe("api client", () => {
   test("poll interval is 5 seconds", () => {
     expect(POLL_INTERVAL_MS).toBe(5000);
   });
+
+  test("pihole endpoint parses the summary and rejects 401", async () => {
+    expect(PIHOLE_ENDPOINT).toBe("/api/pihole");
+    const fakeFetch = (async () =>
+      new Response(JSON.stringify(piholeSummary()), { status: 200 })) as unknown as typeof fetch;
+    const summary = await requestPihole("tok", fakeFetch);
+    expect(summary.available).toBe(true);
+    expect(summary.version).toBe("v6.7");
+
+    const denied = (async () => new Response("no", { status: 401 })) as unknown as typeof fetch;
+    await expect(requestPihole("bad", denied)).rejects.toBeInstanceOf(UnauthorizedError);
+  });
+
+  test("postAction sends POST with the bearer token and parses {ok,error}", async () => {
+    const calls: Array<{ input: string; init: RequestInit | undefined }> = [];
+    const okFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ input: String(input), init });
+      return new Response(JSON.stringify(snapshot({ egress: "off" })), { status: 200 });
+    }) as typeof fetch;
+    const status = await postAction("/api/egress/toggle", "tok", okFetch);
+    expect(status.egress).toBe("off");
+    expect(calls[0].init?.method).toBe("POST");
+    expect(calls[0].init?.headers).toEqual({
+      accept: "application/json",
+      authorization: "Bearer tok",
+    });
+
+    const errFetch = (async () =>
+      new Response(JSON.stringify({ ok: false, error: "no such location" }), { status: 404 })) as
+      unknown as typeof fetch;
+    await expect(postAction("/api/locations/nope", "tok", errFetch)).rejects.toThrow(
+      "no such location",
+    );
+
+    const denied = (async () => new Response("no", { status: 403 })) as unknown as typeof fetch;
+    await expect(postAction("/api/restart", "bad", denied)).rejects.toBeInstanceOf(
+      UnauthorizedError,
+    );
+  });
+
+  test("dausos server endpoint posts hostname and port as JSON", async () => {
+    expect(DAUSOS_SERVER_ENDPOINT).toBe("/api/dausos/server");
+    const calls: Array<{ input: string; init: RequestInit | undefined }> = [];
+    const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ input: String(input), init });
+      return new Response(JSON.stringify(snapshot()), { status: 200 });
+    }) as typeof fetch;
+    await postDausosServer("example.com", 17000, "tok", fakeFetch);
+    expect(calls[0].input).toBe(DAUSOS_SERVER_ENDPOINT);
+    expect(calls[0].init?.method).toBe("POST");
+    expect(calls[0].init?.body).toBe(JSON.stringify({ hostname: "example.com", port: 17000 }));
+    expect((calls[0].init?.headers as Record<string, string>)["content-type"]).toBe(
+      "application/json",
+    );
+  });
+
+  test("events URL carries the token as a query parameter", () => {
+    expect(EVENTS_ENDPOINT).toBe("/api/events");
+    expect(eventsUrl("")).toBe("/api/events");
+    expect(eventsUrl("tok")).toBe("/api/events?token=tok");
+    expect(eventsUrl("a b&c")).toBe("/api/events?token=a%20b%26c");
+  });
 });
 
 describe("embedded artifacts", () => {
@@ -292,34 +459,51 @@ describe("embedded artifacts", () => {
     expect(status).toContain("<title>tsshd status</title>");
     expect(status).toContain("setInterval(fetchStatus, 5000)");
     expect(status).toContain("/api/status");
-    // No external assets (CSP forbids them).
+    expect(status).toContain("/api/pihole");
+    expect(status).toContain("/api/events");
+    expect(status).toContain("EventSource");
+    // No external assets (CSP forbids them); the Pi-hole admin link is relative.
     expect(status).not.toContain('src="http');
     expect(status).not.toContain('href="http');
+    expect(status).toContain('href="/admin/"');
     // Generated placeholders are gone.
     expect(status).not.toContain("__WEBUI_");
-    // Rendered markup: every card and its element ids are present.
+    // Rendered markup: every card, panel and element id is present.
     for (const id of [
+      "live-pill",
+      "live-dot",
+      "live-text",
+      "egress-toggle",
+      "restart",
       "egress-dot",
       "egress-text",
       "uptime",
       "banner",
-      "tunnel-backend",
       "tunnel-health",
+      "tunnel-backend",
       "tunnel-iface",
-      "tunnel-location",
-      "tunnel-restarts",
-      "tunnel-failures",
       "ts-phase",
       "ts-hostname",
       "ts-ip",
       "ts-exitnode",
-      "fw-iface",
       "fw-mode",
+      "fw-iface",
       "fw-upstream",
       "kill-switch",
       "failover",
       "last-error",
+      "tunnel-location",
+      "tunnel-restarts",
+      "tunnel-failures",
       "locations",
+      "dausos-panel",
+      "dausos-server",
+      "dausos-form",
+      "dausos-host",
+      "dausos-port",
+      "dausos-apply",
+      "pihole",
+      "pihole-admin",
       "warnings",
       "version",
       "refreshed",
@@ -328,9 +512,10 @@ describe("embedded artifacts", () => {
     ]) {
       expect(status).toContain('id="' + id + '"');
     }
-    for (const heading of ["Tunnel", "Tailscale", "Egress interface", "Last error", "Locations"]) {
+    for (const heading of ["Tunnel", "Locations", "Dausos server", "Pi-hole"]) {
       expect(status).toContain("<h2>" + heading + "</h2>");
     }
+    expect(status).toContain("data-loc");
   });
 
   test("login page is a self-contained token form", () => {

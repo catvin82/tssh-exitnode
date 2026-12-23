@@ -8,35 +8,103 @@
 <meta name="robots" content="noindex">
 <title>tsshd — token required</title>
 <style>
+/* tsshd token login page — same PolyStrata-flavoured dark theme as the
+   dashboard (self-contained; the login bundle inlines this CSS). */
+
 :root {
-  --bg: #0b0f14; --panel: #121821; --line: #24303f; --text: #e6edf5;
-  --muted: #8fa3b8; --accent: #4cc2ff; --bad: #ff5c5c;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --st-bg: #0e1113;
+  --st-surface: #161a1d;
+  --st-surface-2: #1d2226;
+  --st-line: #2a3036;
+  --st-ink: #eef1f3;
+  --st-ink-muted: #8e979f;
+  --st-accent: #34d399;
+  --st-accent-hover: #4ade80;
+  --st-accent-ink: #052e20;
+  --st-danger-tint: rgba(255, 90, 110, 0.12);
+  --st-danger-text: #ff8a98;
+  --st-focus: #7b93ff;
+  --st-font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --st-font-mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+  color-scheme: dark;
 }
+
 * { box-sizing: border-box; }
+
 body {
-  margin: 0; min-height: 100vh; display: grid; place-items: center;
-  background: var(--bg); color: var(--text); padding: 20px;
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--st-bg);
+  color: var(--st-ink);
+  font: 15px/1.5 var(--st-font);
 }
-form {
-  width: min(380px, 100%); background: var(--panel); border: 1px solid var(--line);
-  border-radius: 14px; padding: 22px;
+
+#login {
+  width: 100%;
+  max-width: 420px;
+  padding: 28px;
+  border: 1px solid var(--st-line);
+  border-radius: 14px;
+  background: var(--st-surface);
 }
-h1 { font-size: 1.05rem; margin: 0 0 6px; letter-spacing: .04em; }
-p { color: var(--muted); font-size: .85rem; margin: 0 0 16px; }
-label { display: block; font-size: .75rem; text-transform: uppercase; letter-spacing: .09em; color: var(--muted); margin-bottom: 6px; }
+
+h1 { margin: 0 0 8px; font-size: 22px; letter-spacing: -0.4px; }
+
+#login p { margin: 0 0 18px; color: var(--st-ink-muted); font-size: 13px; }
+
+code {
+  font: 12px var(--st-font-mono);
+  background: var(--st-surface-2);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+
+label {
+  display: block;
+  font-size: 11px;
+  color: var(--st-ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  margin-bottom: 6px;
+}
+
 input {
-  width: 100%; padding: 11px 12px; border-radius: 9px; border: 1px solid var(--line);
-  background: #0e141c; color: var(--text); font-family: var(--mono); font-size: .9rem;
+  width: 100%;
+  color: inherit;
+  border: 1px solid var(--st-line);
+  background: var(--st-bg);
+  padding: 9px 12px;
+  border-radius: 8px;
+  font: inherit;
 }
-input:focus { outline: 2px solid rgba(76, 194, 255, .45); outline-offset: 1px; border-color: var(--accent); }
+input:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
+
 button {
-  margin-top: 14px; width: 100%; padding: 11px 12px; border-radius: 9px; border: 0;
-  background: var(--accent); color: #05121b; font-weight: 650; font-size: .92rem; cursor: pointer;
+  width: 100%;
+  margin-top: 14px;
+  cursor: pointer;
+  font: inherit;
+  color: var(--st-accent-ink);
+  background: var(--st-accent);
+  border: 1px solid transparent;
+  border-radius: 9px;
+  padding: 9px 13px;
 }
-button:disabled { opacity: .6; cursor: progress; }
-.error { color: var(--bad); font-size: .82rem; margin-top: 12px; min-height: 1.2em; }
+button:hover { background: var(--st-accent-hover); }
+button:disabled { opacity: 0.45; cursor: default; }
+button:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
+
+.error {
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--st-danger-text);
+  overflow-wrap: anywhere;
+}
+.error:empty { display: none; }
 </style>
 </head>
 <body>

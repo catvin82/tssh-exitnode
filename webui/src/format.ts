@@ -50,6 +50,22 @@ export function healthPhrase(phase: string | null | undefined): Phrase {
   return { text: raw || "unknown", tone: "off" };
 }
 
+/** Thousands-separated integer for display (31854 -> "31,854"); bad input -> "—". */
+export function formatCount(value: unknown): string {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  return Math.floor(value).toLocaleString("en-US");
+}
+
+/** Local date-time for a Unix seconds timestamp; bad/absent input -> "—". */
+export function formatUnix(seconds: unknown): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+    return "—";
+  }
+  return new Date(seconds * 1000).toLocaleString();
+}
+
 /** Map a firewall mode to its tone: active ok, bypass warn, blocked bad. */
 export function modeTone(mode: string): Tone {
   if (mode === "active") {
