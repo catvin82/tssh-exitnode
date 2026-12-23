@@ -17,7 +17,8 @@
 #   9. with --pihole: installs Pi-hole and makes it the tailnet's DNS server
 #      (ad blocking for every tailnet device; one admin-console step stays manual)
 #   10. with --webui: enables the built-in status web UI with a generated
-#      bearer token (LAN-reachable by default; restrict via WEBUI_BIND)
+#      bearer token (LAN-reachable by default; restrict via WEBUI_BIND) and,
+#      when tailscale is up, serves it over the tailnet on https://...:8443
 # Safe to re-run: every step is idempotent and skips what is already done.
 #
 # Usage: sudo ./setup.sh [--no-start] [--skip-prompts] [--repo-dir DIR] [--dausos] [--pihole] [--webui]
@@ -163,6 +164,20 @@ net.ipv6.conf.all.forwarding=1
 SYSCTL
   sysctl --system >/dev/null 2>&1 || true
   log "applied forwarding sysctls (/etc/sysctl.d/99-tailscale.conf)"
+fi
+# GRO tuning for exit-node UDP forwarding: rx-udp-gro-forwarding lets the NIC
+# forward UDP GRO packets to tailscale instead of dropping them, and
+# rx-gro-list off avoids coalescing that breaks forwarding. Idempotent and
+# non-fatal: skip gracefully if ethtool or the flags are unsupported.
+GRO_IFACE="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
+if [[ -n "$GRO_IFACE" ]] && command -v ethtool >/dev/null 2>&1; then
+  if ethtool -K "$GRO_IFACE" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1; then
+    log "set rx-udp-gro-forwarding=on, rx-gro-list=off on ${GRO_IFACE} (UDP forwarding fix)"
+  elif ethtool -K "$GRO_IFACE" rx-udp-gro-forwarding on >/dev/null 2>&1; then
+    log "set rx-udp-gro-forwarding=on on ${GRO_IFACE} (rx-gro-list unsupported; fine)"
+  else
+    warn "could not set GRO flags on ${GRO_IFACE}; driver may not support them — skipping"
+  fi
 fi
 
 # ── 6. state directory and environment file ─────────────────────────────────
@@ -526,6 +541,17 @@ if [[ "$WITH_WEBUI" -eq 1 ]]; then
   fi
   WEBUI_BIND_VAL="$(sed -n 's/^WEBUI_BIND=//p' "$ENV_FILE" | head -1)"
   WEBUI_PORT="${WEBUI_BIND_VAL##*:}"
+  # Serve the web UI over HTTPS on the tailnet via tailscale serve (this
+  # script already requires root, so no extra sudo needed). Port 8443, not
+  # 443: pi-hole-FTL owns 80/443 on this machine. Idempotent — serve config
+  # for a port is a single override, so re-running just replaces it.
+  if command -v tailscale >/dev/null 2>&1; then
+    if tailscale serve --bg --https=8443 "http://localhost:${WEBUI_PORT}" >/dev/null 2>&1; then
+      log "serving web UI over the tailnet: https://<this machine's tailscale IP>:8443"
+    else
+      warn "tailscale serve failed (is tailscaled up?); UI stays http:// on the LAN only"
+    fi
+  fi
   LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
   echo
   log "web UI enabled — open http://${LAN_IP:-<this machine>}:${WEBUI_PORT}"
