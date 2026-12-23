@@ -180,6 +180,29 @@ if [[ -n "$GRO_IFACE" ]] && command -v ethtool >/dev/null 2>&1; then
   fi
 fi
 
+# Persist the GRO fix across reboots: a oneshot re-applies it at boot, baking
+# in the interface detected above so the unit needs no shell quoting at runtime.
+if command -v systemctl >/dev/null 2>&1 && [[ -n "$GRO_IFACE" ]]; then
+  cat > /etc/systemd/system/gro-fix.service <<GROUNIT
+[Unit]
+Description=Apply GRO UDP forwarding fix for exit-node traffic
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/ethtool -K ${GRO_IFACE} rx-udp-gro-forwarding on rx-gro-list off
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+GROUNIT
+  chmod 644 /etc/systemd/system/gro-fix.service
+  systemctl daemon-reload
+  systemctl enable gro-fix.service >/dev/null 2>&1
+  log "installed gro-fix.service (GRO fix persists across reboots on ${GRO_IFACE})"
+fi
+
 # ── 6. state directory and environment file ─────────────────────────────────
 install -d -m 0750 "$STATE_DIR" "${STATE_DIR}/configs"
 
