@@ -12,10 +12,63 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Context;
+use serde_json::Value;
 use tokio::process::{Child, Command};
 use tsshd_core::{Location, TunnelPhase};
 
 use crate::cmd;
+
+/// Read the current dausos server (`"host:port"`) from an options.json file.
+/// Returns `None` when the file is missing, unreadable or has no hostname.
+pub fn read_dausos_server(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let doc: Value = serde_json::from_str(&text).ok()?;
+    let host = doc.get("server_hostname")?.as_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let port = doc.get("server_port").and_then(Value::as_u64);
+    Some(match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+/// Validate a dausos server hostname: bare host (no scheme, port, path or
+/// whitespace), DNS-safe characters only, at most 253 characters.
+pub fn valid_dausos_hostname(hostname: &str) -> bool {
+    !hostname.is_empty()
+        && hostname.len() <= 253
+        && !hostname.contains('@')
+        && hostname
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !hostname.starts_with('.')
+        && !hostname.ends_with('.')
+        && !hostname.ends_with('-')
+}
+
+/// Pure rewrite of a dausos options document: set `server_hostname` and
+/// `server_port`, preserving every other field. Errors on a non-object
+/// document or an invalid hostname.
+pub fn patch_dausos_options(doc: &Value, hostname: &str, port: u16) -> Result<Value, String> {
+    if !valid_dausos_hostname(hostname) {
+        return Err(format!("invalid dausos server hostname: {hostname:?}"));
+    }
+    if port == 0 {
+        return Err("invalid dausos server port: must be 1-65535".into());
+    }
+    let Some(object) = doc.as_object() else {
+        return Err("dausos options file is not a JSON object".into());
+    };
+    let mut patched = object.clone();
+    patched.insert(
+        "server_hostname".into(),
+        Value::String(hostname.to_string()),
+    );
+    patched.insert("server_port".into(), Value::from(u64::from(port)));
+    Ok(Value::Object(patched))
+}
 
 /// How the tunnel is brought up/down. WireGuard via `wg-quick`, or a
 /// supervised `dausos-cli` child process.
@@ -651,6 +704,9 @@ mod tests {
         );
     }
 
+    // Spawns /bin/true, which only exists on unix-like systems; the daemon
+    // target is Linux, so the test is gated accordingly.
+    #[cfg(unix)]
     #[tokio::test]
     async fn dausos_spawn_child_runs_the_binary_with_piped_stdin() {
         let backend = DausosBackend {
@@ -664,5 +720,76 @@ mod tests {
         assert!(child.stdin.is_some(), "stdin must be piped");
         let status = child.wait().await.expect("wait for /bin/true");
         assert!(status.success());
+    }
+
+    #[test]
+    fn dausos_server_is_read_from_the_options_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("options.json");
+        std::fs::write(
+            &path,
+            r#"{"server_hostname":"hk-hkg.prod.surfshark.com","server_port":17000,"dns":["1.1.1.1"]}"#,
+        )
+        .expect("write options");
+        assert_eq!(
+            read_dausos_server(&path).as_deref(),
+            Some("hk-hkg.prod.surfshark.com:17000")
+        );
+        assert_eq!(read_dausos_server(&dir.path().join("missing.json")), None);
+        std::fs::write(&path, "{not json").expect("write garbage");
+        assert_eq!(read_dausos_server(&path), None);
+    }
+
+    #[test]
+    fn dausos_hostname_validation_rejects_urls_and_ports() {
+        assert!(valid_dausos_hostname("hk-hkg.prod.surfshark.com"));
+        assert!(valid_dausos_hostname("a-b.c"));
+        assert!(!valid_dausos_hostname(""));
+        assert!(!valid_dausos_hostname("https://host"));
+        assert!(!valid_dausos_hostname("host:17000"));
+        assert!(!valid_dausos_hostname("host/path"));
+        assert!(!valid_dausos_hostname("has space"));
+        assert!(!valid_dausos_hostname("user@host"));
+        assert!(!valid_dausos_hostname(".leading"));
+        assert!(!valid_dausos_hostname("trailing."));
+        assert!(!valid_dausos_hostname(&"x".repeat(254)));
+    }
+
+    #[test]
+    fn dausos_options_patch_preserves_every_other_field() {
+        let doc = serde_json::json!({
+            "server_hostname": "hk-hkg.prod.surfshark.com",
+            "server_port": 17000,
+            "alpn": ["dausos-pq/1"],
+            "dns": ["1.1.1.1", "1.0.0.1"],
+            "tun_name": "wg0",
+            "firewall": false,
+        });
+        let patched =
+            patch_dausos_options(&doc, "nl-ams.prod.surfshark.com", 17001).expect("patch");
+        assert_eq!(
+            patched["server_hostname"].as_str(),
+            Some("nl-ams.prod.surfshark.com")
+        );
+        assert_eq!(patched["server_port"].as_u64(), Some(17001));
+        // Everything else survives untouched.
+        assert_eq!(patched["alpn"], doc["alpn"]);
+        assert_eq!(patched["dns"], doc["dns"]);
+        assert_eq!(patched["tun_name"], doc["tun_name"]);
+        assert_eq!(patched["firewall"], doc["firewall"]);
+        // Input document is not mutated.
+        assert_eq!(
+            doc["server_hostname"],
+            serde_json::json!("hk-hkg.prod.surfshark.com")
+        );
+    }
+
+    #[test]
+    fn dausos_options_patch_rejects_bad_input() {
+        let doc = serde_json::json!({"server_hostname": "h", "server_port": 1});
+        assert!(patch_dausos_options(&doc, "", 17000).is_err());
+        assert!(patch_dausos_options(&doc, "host:17000", 17000).is_err());
+        assert!(patch_dausos_options(&doc, "host", 0).is_err());
+        assert!(patch_dausos_options(&serde_json::json!([1, 2]), "host", 17000).is_err());
     }
 }

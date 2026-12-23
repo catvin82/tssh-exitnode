@@ -12,6 +12,7 @@ mod daemon;
 mod egress;
 mod firewall;
 mod log;
+mod pihole;
 mod tailscale;
 
 use std::net::SocketAddr;

@@ -14,8 +14,11 @@ use tsshd_core::{
     WatchdogAction, WatchdogConfig,
 };
 
-use crate::egress::{DausosBackend, Egress, TunnelBackend, WgQuickBackend};
+use crate::egress::{
+    patch_dausos_options, read_dausos_server, DausosBackend, Egress, TunnelBackend, WgQuickBackend,
+};
 use crate::firewall::{forward_mode, Firewall};
+use crate::pihole::PiholeClient;
 use crate::tailscale::Tailscale;
 
 /// Mutable core protected by one async mutex so transitions are serialized.
@@ -34,6 +37,8 @@ pub struct Daemon {
     pub firewall: Firewall,
     pub core: Mutex<Core>,
     pub tailscale: Mutex<Tailscale>,
+    /// Read-only Pi-hole v6 API client for the web UI panel (cached).
+    pub pihole: PiholeClient,
     pub started_at: u64,
     pub bind_ip: Mutex<Option<Ipv4Addr>>,
     pub shutting_down: AtomicBool,
@@ -125,6 +130,7 @@ impl Daemon {
             firewall,
             core: Mutex::new(core),
             tailscale: Mutex::new(tailscale),
+            pihole: PiholeClient::default(),
             started_at: now_unix(),
             bind_ip: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
@@ -385,6 +391,11 @@ impl Daemon {
             },
             locations,
             active_location: core.state.location.clone(),
+            dausos_server: if self.cfg.tunnel_backend == "dausos" {
+                read_dausos_server(&self.cfg.dausos_options)
+            } else {
+                None
+            },
             bypass_warning: core.state.bypass_warning,
             warnings,
             status_bind: bind_ip.map(|ip| format!("{ip}:{}", self.cfg.status_port)),
@@ -496,6 +507,71 @@ impl Daemon {
         self.snapshot().await
     }
 
+    /// Cached read-only Pi-hole summary for the web UI panel.
+    pub async fn pihole_summary(&self) -> serde_json::Value {
+        self.pihole.summary().await
+    }
+
+    /// Point the dausos backend at a different Surfshark server.
+    ///
+    /// Rewrites `server_hostname`/`server_port` in the options file (every
+    /// other field is preserved) and, when the backend is dausos and egress
+    /// is on, restarts the supervised tunnel so the new server takes effect.
+    /// The wg-quick backend is untouched by this and keeps using its location
+    /// configs.
+    pub async fn set_dausos_server(
+        self: &Arc<Self>,
+        hostname: &str,
+        port: u16,
+    ) -> Result<StatusSnapshot, String> {
+        let options_path = self.cfg.dausos_options.clone();
+        let text = std::fs::read_to_string(&options_path)
+            .map_err(|e| format!("cannot read {}: {e}", options_path.display()))?;
+        let doc: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("{} is not valid JSON: {e}", options_path.display()))?;
+        let patched = patch_dausos_options(&doc, hostname, port)?;
+        let serialized = serde_json::to_string_pretty(&patched)
+            .map_err(|e| format!("cannot serialize options: {e}"))?;
+        std::fs::write(&options_path, format!("{serialized}\n"))
+            .map_err(|e| format!("cannot write {}: {e}", options_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The options file sits beside the dausos auth file; keep it
+            // owner-only like the rest of /etc/dausos.
+            let _ = std::fs::set_permissions(&options_path, std::fs::Permissions::from_mode(0o600));
+        }
+        tracing::info!(target: "tsshd::daemon", event = "state_change", component = "dausos", server = %format!("{hostname}:{port}"), "dausos server updated");
+
+        // Restart the supervised tunnel only when this backend is actually
+        // dausos and egress is on; otherwise the file change simply applies
+        // at the next up/restart.
+        {
+            let mut core = self.core.lock().await;
+            let restartable = core.egress.backend.name() == "dausos"
+                && core.state.egress == EgressMode::On
+                && !core.locations.is_empty();
+            if restartable {
+                tracing::info!(target: "tsshd::daemon", event = "state_change", component = "egress", to = "restarting", "restarting dausos tunnel for new server");
+                core.watchdog.note_manual_restart(now_ms());
+                if let Err(error) = Daemon::bring_egress_up_locked(&mut core, &self.cfg, None).await
+                {
+                    core.egress
+                        .set_status(|s| s.last_error = Some(error.to_string()));
+                } else {
+                    core.egress
+                        .set_status(|s| s.restarts = s.restarts.saturating_add(1));
+                }
+                self.persist_locked(&mut core);
+            } else if core.egress.backend.name() == "dausos" && core.state.egress == EgressMode::On
+            {
+                tracing::warn!(target: "tsshd::daemon", "dausos server updated but the tunnel was not restarted: no location configs available");
+            }
+        }
+        self.reconcile_firewall().await;
+        Ok(self.snapshot().await)
+    }
+
     /// Re-scan the configs directory for new/removed location files.
     pub async fn refresh_locations(self: &Arc<Self>) -> StatusSnapshot {
         let locations = Egress::discover_locations(&self.cfg.configs_dir()).await;
@@ -576,6 +652,8 @@ pub struct StatusSnapshot {
     pub firewall: FirewallView,
     pub locations: Vec<LocationView>,
     pub active_location: Option<String>,
+    /// Current dausos server (`"host:port"`), only when `TUNNEL_BACKEND=dausos`.
+    pub dausos_server: Option<String>,
     pub bypass_warning: bool,
     pub warnings: Vec<String>,
     pub status_bind: Option<String>,
